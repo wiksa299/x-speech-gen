@@ -27,6 +27,20 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
         require(predicate(), message);
     };
     {
+        const auto executable = scratch / engine.filename();
+        Service service(executable, model_assets);
+        wait_for([&] { return service.engine_status().failure == EngineFailure::Launch; },
+            "Missing helper did not report a launch failure");
+        std::this_thread::sleep_for(1200ms);
+        require(!service.ready() && service.recent_incidents().size() == 1,
+            "Automatic retries duplicated the launch incident");
+        const auto staged = scratch / "helper-staged";
+        fs::copy_file(engine, staged);
+        fs::rename(staged, executable);
+        wait_for([&] { return service.ready(); }, "Service did not recover after the helper was restored");
+        require(service.engine_status().failure == EngineFailure::None, "Launch error persisted after recovery");
+    }
+    {
         Service service(engine, scratch, preferences, 150ms);
         wait_for([&] { return service.ready(); }, "Folder fixture did not start");
         require(service.models_folder().path == scratch.u8string(), "Wrong initial models folder");
@@ -256,6 +270,9 @@ int main(int argc, char** argv) {
     check_diagnostic("Balise aéronautique inconnue : unknown");
     service.set_ui_strings(Json::object());
     check_diagnostic("Unknown aviation tag: unknown");
+    const auto incidents = service.recent_incidents();
+    require(incidents.size() >= 2 && incidents.front().source == IncidentSource::Pronunciation &&
+        incidents.front().status == XSG_ENGINE_ERROR, "Failed pronunciation is missing from diagnostics");
 
     const auto wait_model = [&](ModelState state, const char* failure) {
         const auto deadline = std::chrono::steady_clock::now() + 15s;
@@ -272,7 +289,9 @@ int main(int argc, char** argv) {
     service.schedule_preload(options);
     wait_model(ModelState::Ready, "Activation preload did not load a model and voice");
     std::this_thread::sleep_for(150ms);
-    require(service.model_status().state == ModelState::Ready && service.drain().empty(),
+    const auto preloaded = service.model_status();
+    require(preloaded.state == ModelState::Ready && preloaded.loaded_model == options.at("model").get<std::string>() &&
+        service.drain().empty(),
         "Preloading sent audio or unloaded the model before its first use");
 
     const auto check_model_queue = [&](int count, bool cold) {
@@ -297,12 +316,50 @@ int main(int argc, char** argv) {
     check_model_queue(2, false);
     wait_model(ModelState::Unloaded, "Model was not unloaded after the synthesis queue drained");
     require(service.ready(), "Unloading lost the catalog");
+    require(service.engine_status().sleeping, "Idle helper did not report standby");
     service.set_idle_timeout(std::nullopt);
     check_model_queue(1, true);
     std::this_thread::sleep_for(200ms);
     require(service.model_status().state == ModelState::Ready, "Model was unloaded in deactivation mode");
+    require(service.set_engine_mode(EngineMode::Suspended), "Idle helper could not be suspended");
+    require(!service.ready() && !service.restart_engine() &&
+        service.engine_status().mode == EngineMode::Suspended &&
+        service.model_status().state == ModelState::Unloaded, "Suspension kept the helper accessible or a model resident");
+    std::uint64_t rejected = 0;
+    require(service.submit(1, "The cabin is ready.", options, XSG_COMPLETE, rejected) == XSG_UNAVAILABLE,
+        "Synthesis woke a suspended helper");
+    service.set_engine_threads(1);
+    require(service.set_engine_mode(EngineMode::Enabled), "Suspended helper could not resume");
+    auto resume_deadline = std::chrono::steady_clock::now() + 10s;
+    while (!service.ready() && std::chrono::steady_clock::now() < resume_deadline)
+        std::this_thread::sleep_for(5ms);
+    const auto resumed = service.engine_status();
+    require(resumed.ready && resumed.threads == 1 && !resumed.version.empty() && !resumed.phonon_version.empty(),
+        "Resumed helper did not report the configured threads and engine versions");
+    check_model_queue(1, true);
+    const auto before_restart = service.catalog_revision();
+    const auto incident_count = service.recent_incidents().size();
+    require(service.engine_status().can_restart && service.restart_engine(), "Idle helper could not be restarted");
+    const auto restart_deadline = std::chrono::steady_clock::now() + 10s;
+    while (service.catalog_revision() == before_restart && std::chrono::steady_clock::now() < restart_deadline)
+        std::this_thread::sleep_for(5ms);
+    const auto restarted = service.engine_status();
+    require(service.catalog_revision() > before_restart && restarted.ready && !restarted.restarting &&
+        service.model_status().loaded_model.empty(), "Manual restart did not replace the helper and unload the model");
+    require(service.recent_incidents().size() == incident_count && service.drain().empty(),
+        "Manual restart produced spurious failures or client events");
+    check_model_queue(1, true);
     service.set_idle_timeout(100ms);
     wait_model(ModelState::Unloaded, "Model was not unloaded after inactivity");
+
+    Service disabled(fs::u8path(argv[1]), fs::u8path(argv[2]), {}, Service::default_idle_timeout,
+                     Json::object(), EngineMode::Disabled);
+    require(disabled.engine_status().mode == EngineMode::Disabled && !disabled.ready() &&
+        disabled.submit(1, "The cabin is ready.", options, XSG_COMPLETE, rejected) == XSG_UNAVAILABLE,
+        "Disabled helper accepted synthesis at startup");
+    std::this_thread::sleep_for(100ms);
+    require(disabled.catalog_revision() == 0 && disabled.recent_incidents().empty(),
+        "Disabled helper tried to initialize at startup");
 
     test_models_folder(fs::u8path(argv[1]), fs::absolute(fs::u8path(argv[2])));
 }

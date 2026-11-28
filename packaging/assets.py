@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import sys
+from tempfile import TemporaryDirectory
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -31,24 +32,27 @@ def process(root, row, fetch, token):
     if row.get("gated") and token:
         request.add_unredirected_header("Authorization", f"Bearer {token}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".part")
     try:
-        with urlopen(request, timeout=45) as source, temporary.open("wb") as output:
-            received = 0
-            while block := source.read(1024 * 1024):
-                received += len(block)
-                if received > row["bytes"]:
-                    raise ValueError(f"{row['path']}: response too large")
-                output.write(block)
-        if not matches(temporary, row):
-            raise ValueError(f"{row['path']}: downloaded file fails verification")
-        temporary.replace(path)
+        with TemporaryDirectory(prefix=f".{path.name}-", dir=path.parent) as work:
+            temporary = Path(work) / path.name
+            with urlopen(request, timeout=45) as source, temporary.open("wb") as output:
+                received = 0
+                while block := source.read(1024 * 1024):
+                    received += len(block)
+                    if received > row["bytes"]:
+                        raise ValueError(f"{row['path']}: response too large")
+                    output.write(block)
+            if not matches(temporary, row):
+                raise ValueError(f"{row['path']}: downloaded file fails verification")
+            try:
+                temporary.replace(path)
+            except OSError:
+                if not matches(path, row):
+                    raise
     except HTTPError as error:
         raise ValueError(f"{row['path']}: HTTP {error.code}") from None
     except URLError as error:
         raise ValueError(f"{row['path']}: {error.reason}") from None
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def main():

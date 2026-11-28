@@ -4,6 +4,7 @@ import argparse
 from hashlib import file_digest
 import json
 from pathlib import Path
+import struct
 import sys
 import tomllib
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -16,6 +17,54 @@ def release_version():
         return tomllib.load(manifest)["package"]["version"]
 
 
+def matches_target(path, target):
+    """Check the executable format and CPU, including slices of universal Mach-O binaries."""
+    with path.open("rb") as file:
+        header = file.read(64)
+        if target == "linux-x86-64":
+            if len(header) < 64 or header[:7] != b"\x7fELF\x02\x01\x01":
+                return False
+            kind, cpu = struct.unpack_from("<HH", header, 16)
+            return cpu == 62 and kind in (2, 3)
+        if target == "windows-x86-64":
+            if len(header) < 64 or header[:2] != b"MZ":
+                return False
+            (offset,) = struct.unpack_from("<I", header, 60)
+            file.seek(offset)
+            pe = file.read(26)
+            return offset >= 64 and len(pe) == 26 and pe[:6] == b"PE\0\0\x64\x86" and pe[24:26] == b"\x0b\x02"
+
+        wanted_cpu = 0x0100000C if target == "macos-arm64" else 0x01000007
+
+        def matching_macho(header):
+            if len(header) < 32 or header[:4] != b"\xcf\xfa\xed\xfe":
+                return False
+            (cpu, _, kind) = struct.unpack_from("<III", header, 4)
+            return cpu == wanted_cpu and kind in (2, 6, 8)
+
+        if matching_macho(header):
+            return True
+        fat = {b"\xca\xfe\xba\xbe": ">IIIII", b"\xca\xfe\xba\xbf": ">IIQQII",
+               b"\xbe\xba\xfe\xca": "<IIIII", b"\xbf\xba\xfe\xca": "<IIQQII"}
+        if len(header) < 8 or header[:4] not in fat:
+            return False
+        layout = struct.Struct(fat[header[:4]])
+        (count,) = struct.unpack_from(layout.format[0] + "I", header, 4)
+        if not 1 <= count <= 64:
+            return False
+        file.seek(8)
+        table = file.read(count * layout.size)
+        if len(table) != count * layout.size:
+            return False
+        length = path.stat().st_size
+        for cpu, _, offset, size, *_ in layout.iter_unpack(table):
+            if cpu == wanted_cpu and offset >= 8 + len(table) and size >= 32 and offset + size <= length:
+                file.seek(offset)
+                if matching_macho(file.read(32)):
+                    return True
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("install", type=Path)
@@ -25,16 +74,20 @@ def main():
     args = parser.parse_args()
     metadata = json.loads(MANIFEST.read_text(encoding="utf-8"))
     module = {"windows": "win", "linux": "lin", "macos": "mac"}[args.target.split("-")[0]]
-    required = ["README.md", "LICENSE", "xspeech_gen.h", "include/xspeech_gen.h", "licenses/rust/index.tsv",
-                f"X-Speech-Gen/64/{module}.xpl", f"X-Speech-Gen-Diagnostic/64/{module}.xpl",
-                "X-Speech-Gen/NotoSans-Regular.ttf",
+    binaries = [f"X-Speech-Gen/64/{module}.xpl", f"X-Speech-Gen-Diagnostic/64/{module}.xpl",
                 "X-Speech-Gen/bin/xsg-engine" + (".exe" if module == "win" else "")]
+    required = ["README.md", "LICENSE", "xspeech_gen.h", "include/xspeech_gen.h", "licenses/rust/index.tsv",
+                "X-Speech-Gen/NotoSans-Regular.ttf", *binaries]
     catalogs = {"en.json", "fr.json", "es.json"}
     catalogs.update(path.name for path in (args.install / "X-Speech-Gen/locales").glob("*.json"))
     required.extend(f"X-Speech-Gen/locales/{name}" for name in sorted(catalogs))
     missing = [name for name in required if not (args.install / name).is_file()]
     if missing:
         parser.error("Incomplete CMake install: " + ", ".join(missing))
+    for name in binaries:
+        binary = args.install / name
+        if binary.is_symlink() or not matches_target(binary, args.target):
+            parser.error(f"Staged binary does not match {args.target}: {name}")
     for row in metadata["files"]:
         if not matches(args.models / row["path"], row):
             parser.error(f"Asset does not match the release manifest: {row['path']}")

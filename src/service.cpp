@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -19,6 +20,60 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 constexpr int protocol_version = 2;
+constexpr std::size_t max_events = 1024;
+constexpr std::size_t max_profile_bytes = 16 * 1024;
+
+Json read_pending_profile(const fs::path& path) {
+    if (path.empty()) return {};
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return {};
+    char data[max_profile_bytes + 1];
+    file.read(data, sizeof(data));
+    if (!file.eof() || file.bad()) return {};
+    auto value = Json::parse(data, data + file.gcount(), nullptr, false);
+    return value.is_object() ? value : Json();
+}
+
+bool write_pending_profile(const fs::path& path, const Json& profile) {
+    if (path.empty()) return true;
+    const auto bytes = profile.dump();
+    if (bytes.size() > max_profile_bytes) return false;
+    auto temporary = path;
+    temporary += ".part";
+    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+    file << bytes;
+    file.close();
+    std::error_code error;
+    if (file) {
+        fs::rename(temporary, path, error);
+        if (!error) return true;
+    }
+    fs::remove(temporary, error);
+    return false;
+}
+
+bool valid_catalog(const Json& catalog) {
+    if (!catalog.is_object()) return false;
+    const auto models = catalog.find("models");
+    const auto voices = catalog.find("voices");
+    if (models == catalog.end() || voices == catalog.end() || !models->is_array() || !voices->is_array())
+        return false;
+    for (const auto& model : *models) {
+        if (!model.is_object() || !model.value("id", Json()).is_string() ||
+            !model.value("available", Json()).is_boolean() || !model.value("guidance", Json(false)).is_boolean())
+            return false;
+        const auto languages = model.find("languages");
+        if (languages == model.end() || !languages->is_array() ||
+            !std::all_of(languages->begin(), languages->end(), [](const Json& item) { return item.is_string(); }))
+            return false;
+    }
+    for (const auto& voice : *voices) {
+        if (!voice.is_object() || !voice.value("voice_id", Json()).is_string() ||
+            !voice.value("language", Json()).is_string() || !voice.value("locale", Json("")).is_string() ||
+            !voice.value("name", Json("")).is_string()) return false;
+    }
+    return true;
+}
 
 struct Job {
     int client;
@@ -111,21 +166,27 @@ Json request_options(const XsgRequest& request, Json result) {
 }
 
 struct Service::Impl {
-    Impl(fs::path path, fs::path model_root, fs::path settings, std::chrono::milliseconds idle, Json strings)
+    Impl(fs::path path, fs::path model_root, fs::path settings, std::chrono::milliseconds idle, Json strings,
+         EngineMode initial_mode, unsigned threads)
         : engine(std::move(path), [this] {
               std::lock_guard lock(mutex);
               input_changed = true;
               changed.notify_one();
-          }), root(std::move(model_root)), preferences(std::move(settings)), idle_timeout(idle), ui_strings(std::move(strings)) {}
+          }), root(std::move(model_root)), preferences(std::move(settings)),
+             pending_path(preferences.empty() ? fs::path{} : fs::path(preferences).concat(".pending")),
+             idle_timeout(idle), ui_strings(std::move(strings)), pending_profile(read_pending_profile(pending_path)),
+             mode(initial_mode), requested_threads(threads) {}
     Process engine;
     fs::path root;
     fs::path preferences;
+    fs::path pending_path;
     std::optional<std::chrono::milliseconds> idle_timeout;
     Json ui_strings;
     mutable std::mutex mutex;
     std::condition_variable changed;
     std::deque<Job> jobs;
     std::vector<Event> events;
+    std::deque<Incident> incidents;
     std::optional<std::pair<int, std::uint64_t>> active;
     Json catalog;
     Json profile;
@@ -136,38 +197,69 @@ struct Service::Impl {
     std::string preload_error;
     bool model_loading = false;
     bool preload_in_flight = false;
-    bool profile_in_flight = false;
+    Json profile_in_flight;
+    bool profile_retry_blocked = false;
     std::string preferences_error;
     ModelsFolder models;
     std::uint64_t catalog_revision = 0;
     std::uint64_t next_id = 1;
     std::uint64_t cancellation = 0;
     bool running = false; // The catalog can serve requests while the helper sleeps.
+    bool restarting = false;
+    EngineMode mode;
+    bool park_requested = false;
+    bool sleeping = false;
+    EngineFailure engine_failure = EngineFailure::None;
+    unsigned requested_threads;
+    unsigned effective_threads = 0;
+    std::string engine_version;
+    std::string phonon_version;
     bool input_changed = false;
     bool locale_changed = false;
     bool stopping = false;
     std::thread worker;
 
+    bool profile_to_send() const { return pending_profile.is_object() && !profile_retry_blocked; }
+    bool can_change_mode() const {
+        return engine_failure != EngineFailure::Internal && !restarting && !active && jobs.empty() && !models.pending &&
+            !preload_in_flight && !pending_preload.is_object() && !profile_in_flight.is_object();
+    }
+    bool can_restart() const { return running && mode == EngineMode::Enabled && can_change_mode(); }
+
+    void record_incident(IncidentSource source, std::uint32_t status) {
+        if (incidents.size() == 8) incidents.pop_back();
+        incidents.push_front({std::chrono::system_clock::now(), source, status});
+    }
+
     bool emit(Event event) {
         std::lock_guard lock(mutex);
-        if (event.kind == XSG_AUDIO && events.size() >= 1024) return false;
+        if (event.kind == XSG_AUDIO && events.size() >= max_events) return false;
         events.push_back(std::move(event));
         return true;
     }
 
     void run();
-    void reset(std::uint32_t status, const std::optional<Job>& current) {
+    void reset(std::uint32_t status, const std::optional<Job>& current, EngineFailure failure) {
         std::lock_guard lock(mutex);
         running = false;
+        restarting = false;
+        sleeping = false;
+        effective_threads = 0;
+        if (engine_failure != failure)
+            record_incident(IncidentSource::Engine, failure == EngineFailure::Timeout ? XSG_TIMEOUT : status);
+        engine_failure = failure;
         loaded_model.clear();
         model_loading = false;
         if (preload_in_flight)
             preload_error = ui_strings.value("status.engine_lost", "Engine disconnected");
-        if (profile_in_flight)
+        if (profile_in_flight.is_object())
             preferences_error = ui_strings.value("error.preferences", "Preferences could not be saved");
         preload_in_flight = false;
-        profile_in_flight = false;
-        if (current) events.push_back(current->terminal(status));
+        profile_in_flight = nullptr;
+        if (current) {
+            const bool cancelled = failure == EngineFailure::Timeout && cancellation == current->id;
+            events.push_back(current->terminal(cancelled ? XSG_CANCELLED : status));
+        }
         for (const auto& job : jobs) events.push_back(job.terminal(XSG_ENGINE_LOST));
         jobs.clear();
         active.reset();
@@ -188,35 +280,60 @@ void Service::Impl::run() {
     auto idle_since = deadline;
     bool awaiting_first_synthesis = false;
     const auto can_dispatch = [&] {
-        return !current && !preload_in_flight && !profile_in_flight &&
+        return !current && !preload_in_flight && !profile_in_flight.is_object() &&
             (!models.pending || pending_models.is_object());
     };
-    const auto has_work = [&] {
-        return !jobs.empty() || pending_profile.is_object() || pending_models.is_object() || pending_preload.is_object();
+    const auto has_work = [&](bool can_deliver = true) {
+        return (can_deliver && !jobs.empty()) || profile_to_send() || pending_models.is_object() || pending_preload.is_object();
     };
     const auto idle_at = [&] {
         if (!idle_timeout || (*idle_timeout == 0ms && awaiting_first_synthesis))
             return Clock::time_point::max();
         return idle_since + *idle_timeout;
     };
+    const auto wait_for_retry = [&] {
+        std::unique_lock lock(mutex);
+        changed.wait_for(lock, 1s, [&] { return stopping || mode != EngineMode::Enabled || park_requested; });
+    };
     std::uint64_t sent_cancel = 0;
+    bool output_limited = false;
     enum class Phase { Launch, Starting, Ready, Sleeping };
     auto phase = Phase::Launch;
     while (true) {
         {
             std::unique_lock lock(mutex);
+            const auto park = [&] { return mode != EngineMode::Enabled || park_requested; };
             const auto wake = [&] {
-                return stopping || input_changed || phase == Phase::Launch ||
+                return stopping || park() || input_changed || phase == Phase::Launch ||
                     (phase == Phase::Sleeping && has_work()) ||
-                    (phase == Phase::Ready && can_dispatch() && (has_work() || locale_changed)) ||
+                    (phase == Phase::Ready && can_dispatch() && (has_work(events.size() < max_events) || locale_changed)) ||
                     (cancellation && cancellation != sent_cancel);
             };
-            const auto wait_until = phase == Phase::Sleeping ? Clock::time_point::max() :
-                phase == Phase::Ready && can_dispatch() ? idle_at() : deadline;
+            const auto wait_until = phase == Phase::Sleeping || (phase == Phase::Ready && can_dispatch() && has_work()) ?
+                Clock::time_point::max() : phase == Phase::Ready && can_dispatch() ? idle_at() : deadline;
             if (wait_until == Clock::time_point::max()) changed.wait(lock, wake);
             else changed.wait_until(lock, wait_until, wake);
             if (stopping) break;
             input_changed = false;
+            if (park()) {
+                park_requested = false;
+                running = restarting = sleeping = false;
+                effective_threads = 0;
+                loaded_model.clear();
+                preload_error.clear();
+                lock.unlock();
+                std::vector<float>().swap(complete);
+                engine.stop();
+                lock.lock();
+                changed.wait(lock, [&] { return stopping || mode == EngineMode::Enabled; });
+                if (stopping) break;
+                phase = Phase::Launch;
+                continue;
+            }
+            if (restarting && (phase == Phase::Ready || phase == Phase::Sleeping)) {
+                phase = Phase::Launch;
+                std::vector<float>().swap(complete);
+            }
             if (phase == Phase::Sleeping) {
                 if (!has_work()) continue;
                 phase = Phase::Launch;
@@ -224,6 +341,8 @@ void Service::Impl::run() {
             if (phase == Phase::Ready && can_dispatch() && !has_work() && !locale_changed &&
                 !engine.failed() && Clock::now() >= idle_at()) {
                 phase = Phase::Sleeping;
+                sleeping = true;
+                effective_threads = 0;
                 loaded_model.clear();
                 lock.unlock();
                 std::vector<float>().swap(complete);
@@ -232,27 +351,27 @@ void Service::Impl::run() {
             }
         }
         if (phase != Phase::Launch && engine.failed()) {
-            reset(XSG_ENGINE_LOST, current);
+            reset(XSG_ENGINE_LOST, current, EngineFailure::Connection);
             current.reset();
             complete.clear();
             sent_cancel = 0;
             phase = Phase::Launch;
-            std::unique_lock lock(mutex);
-            if (changed.wait_for(lock, 1s, [&] { return stopping; })) break;
+            wait_for_retry();
+            continue;
         }
         if (phase == Phase::Launch) {
             Json init{{"type","init"}, {"root",root.u8string()}, {"protocol",protocol_version}};
             {
                 std::lock_guard lock(mutex);
                 if (!ui_strings.empty()) init["ui_strings"] = ui_strings;
+                init["threads"] = requested_threads;
                 locale_changed = false;
             }
             if (!preferences.empty()) init["preferences"] = preferences.u8string();
             else if (!models.path.empty() && models.path != root.u8string()) init["active_root"] = models.path;
             if (!engine.start() || !engine.send(init)) {
-                reset(XSG_ENGINE_LOST, current);
-                std::unique_lock lock(mutex);
-                if (changed.wait_for(lock, 1s, [&] { return stopping; })) break;
+                reset(XSG_ENGINE_LOST, current, EngineFailure::Launch);
+                wait_for_retry();
                 continue;
             }
             phase = Phase::Starting;
@@ -268,11 +387,10 @@ void Service::Impl::run() {
                     sent = engine.send({{"type", "locale"}, {"ui_strings", ui_strings}});
                     if (sent) locale_changed = false;
                 }
-                if (sent && pending_profile.is_object()) {
+                if (sent && profile_to_send()) {
                     sent = engine.send({{"type", "profile"}, {"profile", pending_profile}});
                     if (sent) {
-                        pending_profile = nullptr;
-                        profile_in_flight = true;
+                        profile_in_flight = pending_profile;
                         deadline = Clock::now() + 10s;
                     }
                 } else if (sent && pending_models.is_object()) {
@@ -289,13 +407,14 @@ void Service::Impl::run() {
                         model_loading = true;
                         deadline = Clock::now() + 30s;
                     }
-                } else if (sent && !jobs.empty()) {
+                } else if (sent && !jobs.empty() && events.size() < max_events) {
                     current.emplace(std::move(jobs.front()));
                     jobs.pop_front();
                     active.emplace(current->client, current->id);
                     offset = 0;
                     complete.clear();
                     sent_cancel = 0;
+                    output_limited = false;
                     current->started = Clock::now();
                     deadline = Clock::now() + 30s;
                     if (!current->preview) {
@@ -312,17 +431,17 @@ void Service::Impl::run() {
             }
             cancel = cancellation;
         }
-        if (current && cancel == current->id && cancel != sent_cancel) {
-            sent_cancel = cancel;
+        const auto cancel_current = [&] {
+            sent_cancel = current->id;
             deadline = Clock::now() + 3s;
-            if (!engine.send({{"type","cancel"}, {"id",cancel}})) deadline = Clock::now();
-        }
+            if (!engine.send({{"type","cancel"}, {"id",sent_cancel}})) deadline = Clock::now();
+        };
+        if (current && cancel == current->id && cancel != sent_cancel) cancel_current();
 
         bool malformed = false;
         for (auto& frame : engine.receive()) {
             if (!frame.samples.empty()) {
-                if (!current || frame.id != current->id || frame.offset != offset ||
-                    offset + frame.samples.size() > max_samples ||
+                if (!current || current->preview || frame.id != current->id || frame.offset != offset ||
                     !std::all_of(frame.samples.begin(), frame.samples.end(), [](float v) { return std::isfinite(v) && std::abs(v) <= 1.f; })) {
                     malformed = true; break;
                 }
@@ -335,100 +454,159 @@ void Service::Impl::run() {
                 offset += frame.samples.size();
                 if (sent_cancel) continue;
                 deadline = Clock::now() + 15s;
-                if (current->delivery == XSG_COMPLETE) {
+                if (offset > max_samples) {
+                    output_limited = true;
+                    cancel_current();
+                } else if (current->delivery == XSG_COMPLETE) {
                     complete.insert(complete.end(), frame.samples.begin(), frame.samples.end());
                 } else if (!emit({current->client, current->id, XSG_AUDIO, XSG_OK, frame.offset, std::move(frame.samples)})) {
-                    malformed = true; break;
+                    output_limited = true;
+                    cancel_current();
                 }
                 continue;
             }
-            const auto& message = frame.message;
-            const auto type = message.value("type", "");
-            if (type == "ready" && message.value("protocol", 0) == protocol_version && message.contains("catalog")) {
-                std::lock_guard lock(mutex);
-                const auto path = message.value("model_root", root.u8string());
-                if (!running || catalog != message["catalog"] || models.path != path) {
-                    catalog = message["catalog"];
-                    models.path = path;
-                    ++catalog_revision;
-                }
-                if (!preferences.empty() || profile.is_null())
-                    profile = message.value("profile", Json());
-                models.error = message.value("model_root_error", "");
-                preferences_error.clear();
-                phase = Phase::Ready;
-                idle_since = Clock::now();
-                awaiting_first_synthesis = false;
-                running = true;
-                continue;
-            }
-            if (type == "preloaded") {
-                std::lock_guard lock(mutex);
-                if (!preload_in_flight) { malformed = true; break; }
-                preload_in_flight = false;
-                model_loading = false;
-                const auto& model = message.at("loaded_model");
-                loaded_model = model.is_string() ? model.get<std::string>() : std::string{};
-                const auto& detail = message.at("detail");
-                preload_error = detail.is_string() ? detail.get<std::string>() : std::string{};
-                awaiting_first_synthesis = !loaded_model.empty() && preload_error.empty();
-                idle_since = Clock::now();
-                continue;
-            }
-            if (type == "profile" || type == "preferences_error") {
-                std::lock_guard lock(mutex);
-                if (!profile_in_flight) { malformed = true; break; }
-                profile_in_flight = false;
-                if (type == "profile") profile = message.at("profile");
-                else preferences_error = message.value("detail", ui_strings.value("error.preferences", "Preferences could not be saved"));
-                continue;
-            }
-            if (type == "models") {
-                std::lock_guard lock(mutex);
-                if (!models.pending) { malformed = true; break; }
-                models.pending = false;
-                if (message.contains("catalog")) {
-                    loaded_model.clear();
-                    preload_error.clear();
+            try {
+                const auto& message = frame.message;
+                const auto type = message.value("type", "");
+                if (type == "ready") {
+                    if (phase != Phase::Starting || message.value("protocol", 0) != protocol_version ||
+                        !valid_catalog(message.at("catalog"))) { malformed = true; break; }
+                    const auto path = message.value("model_root", root.u8string());
+                    const auto saved = message.value("profile", Json());
+                    if (!saved.is_null() && !saved.is_object()) { malformed = true; break; }
+                    auto root_error = message.value("model_root_error", "");
+                    auto version = message.value("engine_version", "");
+                    auto phonon = message.value("phonon_version", "");
+                    const auto threads = message.value("threads", 0u);
+                    std::lock_guard lock(mutex);
+                    if (mode != EngineMode::Enabled || park_requested) continue;
+                    if (!running || catalog != message["catalog"] || models.path != path) {
+                        catalog = message["catalog"];
+                        models.path = path;
+                        ++catalog_revision;
+                    }
+                    if (!preferences.empty() || profile.is_null())
+                        profile = saved;
+                    models.error = std::move(root_error);
+                    profile_retry_blocked = false;
+                    phase = Phase::Ready;
+                    idle_since = Clock::now();
                     awaiting_first_synthesis = false;
-                    catalog = message.at("catalog");
-                    models.path = message.at("model_root").get<std::string>();
-                    ++catalog_revision;
+                    running = true;
+                    restarting = false;
+                    sleeping = false;
+                    engine_failure = EngineFailure::None;
+                    engine_version = std::move(version);
+                    phonon_version = std::move(phonon);
+                    effective_threads = threads;
+                    continue;
                 }
-                models.error = message.value("detail", "");
-                continue;
-            }
-            if (!current || message.value("id", std::uint64_t(0)) != current->id) { malformed = true; break; }
-            if (type == "prepared") {
-                if (current->client < 0 && !sent_cancel)
-                    emit({current->client, current->id, prepared_event, XSG_OK, 0, {}, message.value("text", "")});
-                continue;
-            }
-            if (type != "done" && type != "preview") { malformed = true; break; }
-            {
-                std::lock_guard lock(mutex);
-                const auto status_text = message.value("status", "");
-                const auto status = cancellation == current->id || status_text == "cancelled" ? XSG_CANCELLED :
-                    type == "preview" ? (message.contains("text") ? XSG_OK : XSG_ENGINE_ERROR) :
-                    status_text == "ok" && offset ? XSG_OK : XSG_ENGINE_ERROR;
-                if (type == "done") {
+                if (type == "preloaded") {
+                    std::lock_guard lock(mutex);
+                    if (!preload_in_flight) { malformed = true; break; }
                     const auto& model = message.at("loaded_model");
-                    auto actual_model = model.is_string() ? model.get<std::string>() : std::string{};
-                    if (actual_model != loaded_model) awaiting_first_synthesis = false;
-                    loaded_model = std::move(actual_model);
+                    const auto& detail = message.at("detail");
+                    if ((!model.is_null() && !model.is_string()) || (!detail.is_null() && !detail.is_string())) {
+                        malformed = true; break;
+                    }
+                    preload_in_flight = false;
                     model_loading = false;
+                    loaded_model = model.is_string() ? model.get<std::string>() : std::string{};
+                    preload_error = detail.is_string() ? detail.get<std::string>() : std::string{};
+                    if (!preload_error.empty()) record_incident(IncidentSource::Model, XSG_ENGINE_ERROR);
+                    awaiting_first_synthesis = !loaded_model.empty() && preload_error.empty();
+                    idle_since = Clock::now();
+                    continue;
                 }
-                if (type == "done" && status == XSG_OK && current->delivery == XSG_COMPLETE)
-                    events.push_back({current->client, current->id, XSG_AUDIO, XSG_OK, 0, std::move(complete)});
-                events.push_back(current->terminal(status,
-                    message.value(type == "preview" && status == XSG_OK ? "text" : "detail", ""),
-                    message.value("stats", Json())));
-                active.reset();
-                cancellation = 0;
+                if (type == "profile" || type == "preferences_error") {
+                    std::lock_guard lock(mutex);
+                    if (!profile_in_flight.is_object()) { malformed = true; break; }
+                    const bool latest = profile_in_flight == pending_profile;
+                    if (type == "profile") {
+                        const auto& saved = message.at("profile");
+                        if (!saved.is_object()) { malformed = true; break; }
+                        for (auto item = profile_in_flight.begin(); item != profile_in_flight.end(); ++item) {
+                            if (!saved.contains(item.key()) || saved.at(item.key()) != item.value()) {
+                                malformed = true;
+                                break;
+                            }
+                        }
+                        if (malformed) break;
+                        profile = saved;
+                        if (latest) {
+                            pending_profile = nullptr;
+                            std::error_code error;
+                            if (!pending_path.empty()) fs::remove(pending_path, error);
+                            preferences_error = error ? ui_strings.value("error.preferences", "Preferences could not be saved") : "";
+                        }
+                    } else {
+                        preferences_error = message.value("detail", ui_strings.value("error.preferences", "Preferences could not be saved"));
+                        profile_retry_blocked = latest;
+                    }
+                    profile_in_flight = nullptr;
+                    continue;
+                }
+                if (type == "models") {
+                    std::lock_guard lock(mutex);
+                    if (!models.pending || pending_models.is_object()) { malformed = true; break; }
+                    auto detail = message.value("detail", "");
+                    if (message.contains("catalog") &&
+                        (!valid_catalog(message.at("catalog")) || !message.at("model_root").is_string())) {
+                        malformed = true; break;
+                    }
+                    models.pending = false;
+                    if (message.contains("catalog")) {
+                        loaded_model.clear();
+                        preload_error.clear();
+                        awaiting_first_synthesis = false;
+                        catalog = message.at("catalog");
+                        models.path = message.at("model_root").get<std::string>();
+                        ++catalog_revision;
+                    }
+                    models.error = std::move(detail);
+                    continue;
+                }
+                if (!current || message.value("id", std::uint64_t(0)) != current->id) { malformed = true; break; }
+                if (type == "prepared") {
+                    if (current->client < 0 && !sent_cancel)
+                        emit({current->client, current->id, prepared_event, XSG_OK, 0, {}, message.value("text", "")});
+                    continue;
+                }
+                if (type != (current->preview ? "preview" : "done")) { malformed = true; break; }
+                {
+                    std::lock_guard lock(mutex);
+                    const auto status_text = message.value("status", "");
+                    const auto status = cancellation == current->id ? XSG_CANCELLED :
+                        output_limited ? XSG_OUTPUT_LIMIT : status_text == "cancelled" ? XSG_CANCELLED :
+                        type == "preview" ? (message.contains("text") ? XSG_OK : XSG_ENGINE_ERROR) :
+                        status_text == "ok" && offset ? XSG_OK : XSG_ENGINE_ERROR;
+                    auto detail = message.value(type == "preview" && status == XSG_OK ? "text" : "detail", "");
+                    if (status == XSG_OUTPUT_LIMIT)
+                        detail = ui_strings.value("error.audio_output_limit", "Audio delivery limit exceeded");
+                    auto stats = message.value("stats", Json());
+                    if (status == XSG_ENGINE_ERROR)
+                        record_incident(current->preview ? IncidentSource::Pronunciation : IncidentSource::Synthesis, status);
+                    if (type == "done") {
+                        const auto& model = message.at("loaded_model");
+                        if (!model.is_null() && !model.is_string()) { malformed = true; break; }
+                        auto actual_model = model.is_string() ? model.get<std::string>() : std::string{};
+                        if (actual_model != loaded_model) awaiting_first_synthesis = false;
+                        loaded_model = std::move(actual_model);
+                        model_loading = false;
+                    }
+                    if (type == "done" && status == XSG_OK && current->delivery == XSG_COMPLETE)
+                        events.push_back({current->client, current->id, XSG_AUDIO, XSG_OK, 0, std::move(complete)});
+                    events.push_back(current->terminal(status, std::move(detail), std::move(stats)));
+                    active.reset();
+                    cancellation = 0;
+                }
+                current.reset();
+                sent_cancel = 0;
+                idle_since = Clock::now();
+            } catch (const Json::exception&) {
+                malformed = true;
+                break;
             }
-            current.reset();
-            sent_cancel = 0;
-            idle_since = Clock::now();
         }
         bool pending;
         {
@@ -436,25 +614,35 @@ void Service::Impl::run() {
             pending = phase == Phase::Starting || !can_dispatch();
         }
         if (malformed || (pending && Clock::now() >= deadline)) {
-            reset(malformed ? XSG_ENGINE_LOST : (sent_cancel ? XSG_CANCELLED : XSG_TIMEOUT), current);
+            reset(malformed ? XSG_ENGINE_LOST : current && output_limited ? XSG_OUTPUT_LIMIT :
+                  sent_cancel ? XSG_CANCELLED : XSG_TIMEOUT, current,
+                  malformed ? EngineFailure::Connection : EngineFailure::Timeout);
             current.reset();
             complete.clear();
             engine.stop();
             phase = Phase::Launch;
             sent_cancel = 0;
+            if (malformed) wait_for_retry();
         }
     }
     engine.stop();
 }
 
-Service::Service(fs::path engine, fs::path root, fs::path preferences, std::chrono::milliseconds idle_timeout, Json ui_strings)
-    : impl_(std::make_unique<Impl>(std::move(engine), std::move(root), std::move(preferences), idle_timeout, std::move(ui_strings))) {
+Service::Service(fs::path engine, fs::path root, fs::path preferences, std::chrono::milliseconds idle_timeout,
+                 Json ui_strings, EngineMode engine_mode, unsigned threads)
+    : impl_(std::make_unique<Impl>(std::move(engine), std::move(root), std::move(preferences),
+                                  idle_timeout, std::move(ui_strings), engine_mode, threads)) {
     impl_->worker = std::thread([state = impl_.get()] {
         try { state->run(); }
         catch (const std::exception&) {
             state->engine.stop();
             std::lock_guard lock(state->mutex);
             state->running = false;
+            state->restarting = false;
+            state->sleeping = false;
+            state->engine_failure = EngineFailure::Internal;
+            state->effective_threads = 0;
+            state->record_incident(IncidentSource::Engine, XSG_ENGINE_LOST);
             if (state->active)
                 state->events.push_back({state->active->first, state->active->second, XSG_DONE, XSG_ENGINE_LOST});
             for (const auto& job : state->jobs)
@@ -510,7 +698,7 @@ std::uint32_t Service::submit(int client, std::string text, Json options, std::u
     std::lock_guard lock(impl_->mutex);
     if (!impl_->running) return XSG_UNAVAILABLE;
     if (impl_->models.pending) return XSG_BUSY;
-    if (impl_->jobs.size() >= 8 || impl_->events.size() >= 1024) return XSG_BUSY;
+    if (impl_->jobs.size() >= 8 || impl_->events.size() >= max_events) return XSG_BUSY;
     const auto model_id = options.value("model", "phonon-40m-en");
     const auto& models = impl_->catalog.at("models");
     const auto model = std::find_if(models.begin(), models.end(), [&](const Json& m) {
@@ -553,10 +741,17 @@ std::uint32_t Service::cancel(int client, std::uint64_t id) {
     return XSG_OK;
 }
 
+bool Service::request_queued(int client, std::uint64_t id) const {
+    std::lock_guard lock(impl_->mutex);
+    return std::any_of(impl_->jobs.begin(), impl_->jobs.end(),
+        [&](const Job& job) { return job.client == client && job.id == id; });
+}
+
 std::vector<Event> Service::drain() {
     std::lock_guard lock(impl_->mutex);
     std::vector<Event> events;
     events.swap(impl_->events);
+    if (events.size() >= max_events) impl_->changed.notify_one();
     return events;
 }
 Json Service::catalog() const { std::lock_guard lock(impl_->mutex); return impl_->catalog; }
@@ -569,7 +764,50 @@ ModelStatus Service::model_status() const {
     std::lock_guard lock(impl_->mutex);
     const auto state = impl_->model_loading || impl_->pending_preload.is_object() ? ModelState::Loading :
         impl_->loaded_model.empty() ? ModelState::Unloaded : ModelState::Ready;
-    return {state, impl_->preload_error};
+    return {state, impl_->preload_error, impl_->loaded_model};
+}
+EngineStatus Service::engine_status() const {
+    std::lock_guard lock(impl_->mutex);
+    return {impl_->running, impl_->restarting, impl_->can_restart(), impl_->mode, impl_->sleeping,
+            impl_->can_change_mode(), impl_->engine_version, impl_->phonon_version, impl_->effective_threads,
+            impl_->engine_failure};
+}
+bool Service::restart_engine() {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->can_restart()) return false;
+    impl_->running = false;
+    impl_->restarting = true;
+    impl_->sleeping = false;
+    impl_->effective_threads = 0;
+    impl_->loaded_model.clear();
+    impl_->preload_error.clear();
+    impl_->input_changed = true;
+    impl_->changed.notify_one();
+    return true;
+}
+bool Service::set_engine_mode(EngineMode mode) {
+    std::lock_guard lock(impl_->mutex);
+    if (mode == impl_->mode) return true;
+    if (!impl_->can_change_mode()) return false;
+    impl_->mode = mode;
+    impl_->engine_failure = EngineFailure::None;
+    impl_->running = false;
+    impl_->park_requested |= mode != EngineMode::Enabled;
+    impl_->sleeping = false;
+    impl_->effective_threads = 0;
+    impl_->loaded_model.clear();
+    impl_->preload_error.clear();
+    impl_->input_changed = true;
+    impl_->changed.notify_one();
+    return true;
+}
+void Service::set_engine_threads(unsigned threads) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->requested_threads = threads;
+}
+std::vector<Incident> Service::recent_incidents() const {
+    std::lock_guard lock(impl_->mutex);
+    return {impl_->incidents.begin(), impl_->incidents.end()};
 }
 void Service::set_idle_timeout(std::optional<std::chrono::milliseconds> timeout) {
     std::lock_guard lock(impl_->mutex);
@@ -579,6 +817,7 @@ void Service::set_idle_timeout(std::optional<std::chrono::milliseconds> timeout)
 }
 void Service::schedule_preload(Json options) {
     std::lock_guard lock(impl_->mutex);
+    if (impl_->mode != EngineMode::Enabled) return;
     impl_->pending_preload = std::move(options);
     impl_->preload_error.clear();
     impl_->changed.notify_one();
@@ -598,11 +837,18 @@ std::uint32_t Service::configure_models(ModelsAction action, std::string path) {
     impl_->changed.notify_one();
     return XSG_OK;
 }
-Json Service::profile() const { std::lock_guard lock(impl_->mutex); return impl_->profile; }
+Json Service::profile() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->pending_profile.is_object() ? impl_->pending_profile : impl_->profile;
+}
 void Service::save_profile(Json profile) {
     std::lock_guard lock(impl_->mutex);
+    if (!profile.is_object()) return;
+    profile.erase("model_root");
+    if (!write_pending_profile(impl_->pending_path, profile))
+        impl_->preferences_error = impl_->ui_strings.value("error.preferences", "Preferences could not be saved");
     impl_->pending_profile = std::move(profile);
-    impl_->preferences_error.clear();
+    impl_->profile_retry_blocked = false;
     impl_->changed.notify_one();
 }
 void Service::set_ui_strings(Json strings) {

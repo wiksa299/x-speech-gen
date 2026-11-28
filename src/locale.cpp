@@ -98,14 +98,16 @@ void Locale::load(const std::filesystem::path& root, int selection) {
                     throw std::runtime_error("invalid translation for " + key);
             }
             for (const auto& [key, item] : json.items()) if (english.contains(key)) strings[key] = item;
+            return true;
         } catch (const std::exception& error) {
             const auto message = "X-Speech Gen: " + path.u8string() + ": " + error.what() + "\n";
             XPLMDebugString(message.c_str());
+            return false;
         }
     };
     overlay("en");
     const std::string_view code = selection == 0 ? simulator_language() : interface_languages.at(selection);
-    if (code != "en") overlay(code.data());
+    code_ = code != "en" && overlay(code.data()) ? code : "en";
     entries_.clear();
     for (const auto& [key, item] : strings.items()) {
         const auto& value = item.get_ref<const std::string&>();
@@ -121,6 +123,12 @@ const Locale::Entry& Locale::entry(const char* key) const {
 
 const char* Locale::text(const char* key) const { return entry(key).text.c_str(); }
 const char* Locale::label(const char* key) const { return entry(key).label.c_str(); }
+
+std::string Locale::glyph_text() const {
+    std::string text;
+    for (const auto& [key, entry] : entries_) text += entry.text;
+    return text;
+}
 
 std::string Locale::format(const char* key, std::initializer_list<std::pair<std::string, std::string>> args) const {
     const auto& pattern = entry(key).text;

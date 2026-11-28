@@ -455,6 +455,15 @@ impl Engine {
     }
 }
 
+fn configure_threads(requested: Option<usize>) -> Result<usize> {
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = requested.unwrap_or(2).clamp(1, available);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build_global()?;
+    Ok(threads)
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--version" {
@@ -462,10 +471,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Inference competes with the simulator for CPU time.
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .build_global()?;
     if args.is_empty() {
         transport::serve()
     } else if args.len() == 3 && args[0] == "prepare" {
@@ -486,6 +491,7 @@ fn main() -> Result<()> {
         );
         Ok(())
     } else if args.len() == 4 && args[0] == "check" {
+        configure_threads(None)?;
         let mut engine = Engine::open(PathBuf::from(&args[1]))?;
         let request: transport::Request = serde_json::from_reader(fs::File::open(&args[2])?)?;
         let mut wav = hound::WavWriter::create(

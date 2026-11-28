@@ -21,10 +21,13 @@ public:
     void load(const std::filesystem::path& provider_root, int selection);
     const char* text(const char* key) const;
     const char* label(const char* key) const;
+    const std::string& code() const { return code_; }
+    std::string glyph_text() const;
     std::string format(const char* key, std::initializer_list<std::pair<std::string, std::string>> args) const;
     std::map<std::string, std::string> engine_strings() const;
 private:
     struct Entry { std::string text, label; };
+    std::string code_ = "en";
     const Entry& entry(const char* key) const;
     std::map<std::string, Entry, std::less<>> entries_;
 };

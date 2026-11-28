@@ -81,7 +81,8 @@ typedef struct XsgRequest {
 /* Receive on X-Plane's main thread. AUDIO buffers are mono float32 at
  * XSG_SAMPLE_RATE and remain valid only during the callback. Offset counts
  * samples from the start. DONE is terminal, even if no AUDIO was received.
- * An error may terminate a stream after partial audio. */
+ * An error may terminate a stream after partial audio. XSG_OUTPUT_LIMIT in
+ * DONE indicates that this request reached a provider audio delivery limit. */
 typedef struct XsgEvent {
     uint32_t version, struct_size, kind, status;
     uint64_t request_id, offset;

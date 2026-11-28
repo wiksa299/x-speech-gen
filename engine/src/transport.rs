@@ -37,6 +37,7 @@ enum Command {
         protocol: u32,
         preferences: Option<PathBuf>,
         active_root: Option<PathBuf>,
+        threads: Option<usize>,
         #[serde(default)]
         ui_strings: HashMap<String, String>,
     },
@@ -118,12 +119,14 @@ pub fn serve() -> Result<()> {
         protocol: PROTOCOL_VERSION,
         preferences,
         active_root,
+        threads,
         ui_strings,
     } = commands.recv()?
     else {
         bail!("Expected protocol {PROTOCOL_VERSION} initialization");
     };
     locale::set_catalog(ui_strings);
+    let threads = crate::configure_threads(threads)?;
     let mut profile = preferences
         .as_deref()
         .and_then(read_profile)
@@ -161,6 +164,7 @@ pub fn serve() -> Result<()> {
     message(
         &mut output,
         json!({"type":"ready","protocol":PROTOCOL_VERSION,"catalog":engine.capabilities(),
+            "engine_version":env!("CARGO_PKG_VERSION"),"phonon_version":env!("XSG_PHONON_VERSION"),"threads":threads,
             "profile":profile,"model_root":engine.root,"model_root_error":folder_error}),
     )?;
     while let Ok(command) = commands.recv() {

@@ -1,5 +1,21 @@
-// Minimal SDK host for the provider and the diagnostic module on Linux.
+// Minimal SDK host for the provider and the diagnostic module.
+#include <XPLMDefs.h>
+#if defined(_WIN32) || defined(__APPLE__)
+// Export the mock SDK without enabling X-Plane's private FMOD headers.
+#undef XPLM_API
+#ifdef _WIN32
+#define XPLM_API __declspec(dllexport)
+#else
+#define XPLM_API __attribute__((visibility("default")))
+#endif
+#endif
 #include "plugin.hpp"
+#ifdef __linux__
+#include "locale.hpp"
+#include "window.hpp"
+#include <signal.h>
+#include <unistd.h>
+#endif
 #include <XPLMDisplay.h>
 #include <XPLMMenus.h>
 #include <XPLMPanelGraphics.h>
@@ -10,15 +26,16 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
-#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <set>
-#include <signal.h>
 #include <thread>
-#include <unistd.h>
+
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 namespace {
 namespace fs = std::filesystem;
@@ -30,6 +47,7 @@ XPLMLanguageCode sim_language = xplm_Language_English;
 unsigned locale_warnings = 0;
 fs::path root;
 unsigned draw_calls = 0;
+int provider_minimum_width = 0;
 std::set<std::uint32_t> provider_colors;
 struct Plugin {
     void* module = nullptr;
@@ -56,7 +74,11 @@ void require(bool condition, const char* message) {
     if (!condition) { std::cerr << message << '\n'; std::exit(1); }
 }
 template <typename T> T symbol(void* module, const char* name) {
+#ifdef _WIN32
+    auto result = reinterpret_cast<T>(GetProcAddress(static_cast<HMODULE>(module), name));
+#else
     auto result = reinterpret_cast<T>(dlsym(module, name));
+#endif
     require(result != nullptr, name);
     return result;
 }
@@ -64,8 +86,17 @@ void load(int id, const char* binary, fs::path apparent) {
     current = id;
     auto& plugin = plugins[id];
     plugin.path = std::move(apparent);
+#ifdef _WIN32
+    auto location = fs::absolute(fs::u8path(binary));
+    plugin.module = LoadLibraryW(location.make_preferred().c_str());
+    if (!plugin.module) {
+        const auto error = "Could not load " + std::string(binary) + " (Windows error " + std::to_string(GetLastError()) + ")";
+        require(false, error.c_str());
+    }
+#else
     plugin.module = dlopen(binary, RTLD_NOW | RTLD_LOCAL);
     if (!plugin.module) require(false, dlerror());
+#endif
     char name[256]{}, signature[256]{}, description[256]{};
     require(symbol<int(*)(char*, char*, char*)>(plugin.module, "XPluginStart")(name, signature, description) == 1, "start");
     plugin.signature = signature;
@@ -101,6 +132,20 @@ void show(int id) {
     plugin.menu(plugin.menu_ref, nullptr);
     plugin.window.drawWindowFunc(reinterpret_cast<XPLMWindowID>(&plugin.window), plugin.window.refcon);
 }
+#ifdef __linux__
+pid_t find_worker_pid() {
+    for (const auto& task : fs::directory_iterator("/proc/self/task")) {
+        std::ifstream children(task.path() / "children");
+        pid_t candidate;
+        while (children >> candidate) {
+            std::error_code error;
+            const auto executable = fs::read_symlink(fs::path("/proc") / std::to_string(candidate) / "exe", error);
+            if (!error && executable.filename() == "xsg-engine") return candidate;
+        }
+    }
+    return -1;
+}
+#endif
 }
 
 extern "C" {
@@ -111,13 +156,13 @@ XPLMPluginID XPLMFindPluginBySignature(const char* signature) {
     return XPLM_NO_PLUGIN_ID;
 }
 void XPLMGetPluginInfo(XPLMPluginID id, char*, char* path, char*, char*) {
-    if (path) std::strcpy(path, plugins[id].path.c_str());
+    if (path) std::strcpy(path, plugins[id].path.u8string().c_str());
 }
-void XPLMGetPrefsPath(char* path) { std::strcpy(path, (root / "X-Plane.prf").c_str()); }
-void XPLMGetSystemPath(char* path) { std::strcpy(path, root.c_str()); }
+void XPLMGetPrefsPath(char* path) { std::strcpy(path, (root / "X-Plane.prf").u8string().c_str()); }
+void XPLMGetSystemPath(char* path) { std::strcpy(path, root.u8string().c_str()); }
 void XPLMEnableFeature(const char*, int) {}
 void XPLMDebugString(const char* message) {
-    if (std::strstr(message, "/locales/")) ++locale_warnings;
+    if (std::strstr(message, "/locales/") || std::strstr(message, "\\locales\\")) ++locale_warnings;
     std::cerr << message;
 }
 void XPLMSendMessageToPlugin(XPLMPluginID id, int message, void* parameter) {
@@ -150,6 +195,11 @@ void XPLMSendMessageToPlugin(XPLMPluginID id, int message, void* parameter) {
     current = sender;
 }
 XPLMLanguageCode XPLMGetLanguage() { return sim_language; }
+void XPLMGetVersions(int* xplane, int* sdk, XPLMHostApplicationID* host) {
+    *xplane = 12440;
+    *sdk = 440;
+    *host = xplm_Host_XPlane;
+}
 float XPLMGetElapsedTime() { return std::chrono::duration<float>(Clock::now() - started).count(); }
 XPLMMenuID XPLMFindPluginsMenu() { return reinterpret_cast<XPLMMenuID>(&plugins); }
 int XPLMAppendMenuItem(XPLMMenuID menu, const char* label, void*, int) {
@@ -178,6 +228,9 @@ void XPLMGetMouseLocationGlobal(int* x, int* y) { *x = 0; *y = 0; }
 XPLMWindowID XPLMCreateWindowEx(XPLMCreateWindow_t* params) {
     plugins[current].window = *params;
     return reinterpret_cast<XPLMWindowID>(&plugins[current].window);
+}
+void XPLMSetWindowResizingLimits(XPLMWindowID window, int min_width, int, int, int) {
+    if (window == reinterpret_cast<XPLMWindowID>(&plugins[1].window)) provider_minimum_width = min_width;
 }
 void XPLMDestroyWindow(XPLMWindowID) {}
 int XPLMGetWindowIsVisible(XPLMWindowID window) { return reinterpret_cast<XPLMCreateWindow_t*>(window)->visible; }
@@ -259,21 +312,108 @@ void check_locales(const fs::path& catalogs) {
     reload(xplm_Language_English, "Settings", "Test client");
     fs::copy(catalogs, root / "locales", fs::copy_options::recursive | fs::copy_options::overwrite_existing);
 }
+
+#ifdef __linux__
+void check_clipboard() {
+    const auto paste = root / "bin/wl-paste";
+    std::ofstream(paste) << "#!/bin/sh\n"
+        "touch \"$XSG_TEST_CLIPBOARD_STARTED\"\n"
+        "while [ ! -f \"$XSG_TEST_CLIPBOARD_RELEASE\" ]; do sleep 0.01; done\n"
+        "printf '%s' 'Confirmation différée'\n";
+    fs::permissions(paste, fs::perms::owner_exec, fs::perm_options::add);
+    const auto started = root / "clipboard-started";
+    const auto release = root / "clipboard-release";
+    const auto* path = std::getenv("PATH");
+    const auto test_path = (root / "bin").string() + ':' + (path ? path : "/usr/bin:/bin");
+    setenv("PATH", test_path.c_str(), 1);
+    setenv("WAYLAND_DISPLAY", "test", 1);
+    unsetenv("DISPLAY");
+    setenv("XSG_TEST_CLIPBOARD_STARTED", started.c_str(), 1);
+    setenv("XSG_TEST_CLIPBOARD_RELEASE", release.c_str(), 1);
+
+    current = 0;
+    xsg::Locale locale;
+    std::string sample = "Sample";
+    bool focus = true;
+    xsg::Window editor([&] {
+        if (std::exchange(focus, false)) ImGui::SetKeyboardFocusHere();
+        editor.edit_text("##sample", sample);
+    });
+    editor.load_locale(locale, root, 1);
+    editor.show("Clipboard");
+    auto& window = plugins[0].window;
+    auto id = reinterpret_cast<XPLMWindowID>(&window);
+    const auto draw = [&] { window.drawWindowFunc(id, window.refcon); };
+    const auto shortcut = [&](char key) {
+        window.handleKeyFunc(id, key, xplm_ControlFlag | xplm_DownFlag, key, window.refcon, 0);
+        draw();
+        window.handleKeyFunc(id, 0, xplm_UpFlag, key, window.refcon, 0);
+        draw();
+    };
+    const auto until = [&](auto predicate, const char* message) {
+        const auto deadline = Clock::now() + 1s;
+        while (!predicate() && Clock::now() < deadline) {
+            draw();
+            std::this_thread::sleep_for(2ms);
+        }
+        require(predicate(), message);
+    };
+    draw();
+    draw();
+    shortcut('A');
+    shortcut('V');
+    until([&] { return fs::exists(started); }, "Paste helper did not start");
+    require(sample == "Sample", "Field changed before the clipboard helper responded");
+    std::ofstream(release) << '\n';
+    until([&] { return sample == "Confirmation différée"; }, "Deferred paste did not replace the selection");
+    shortcut('Z');
+    require(sample == "Sample", "Deferred paste could not be undone");
+}
+#endif
+
+#if defined(_WIN32) || defined(__APPLE__)
+PLUGIN_API int xsg_native_host(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
     require(argc == 5 || argc == 6, "Expected provider, diagnostic, engine and asset root");
-    std::string temporary = (fs::temp_directory_path() / "xsg-native-XXXXXX").string();
-    require(mkdtemp(temporary.data()) != nullptr, "Cannot create test directory");
-    root = temporary;
-    if (argc == 6) fs::copy(argv[5], root / "locales", fs::copy_options::recursive);
+    root = fs::temp_directory_path() / ("xsg-native-" + std::to_string(Clock::now().time_since_epoch().count()));
+    require(fs::create_directory(root), "Cannot create test directory");
+    if (argc == 6) fs::copy(fs::u8path(argv[5]), root / "locales", fs::copy_options::recursive);
     fs::create_directories(root / "bin");
-    fs::create_symlink(fs::absolute(argv[3]), root / "bin/xsg-engine");
+    const auto engine = fs::absolute(fs::u8path(argv[3]));
+#ifdef __linux__
+    fs::create_symlink(engine, root / "bin/xsg-engine");
+    setenv("XSG_MODEL_ROOT", argv[4], 1);
+#else
+    fs::copy_file(engine, root / "bin" / engine.filename());
+    fs::create_directory(root / "models");
+    fs::copy(fs::u8path(argv[4]) / "models/phonon-31m-en", root / "models/phonon-31m-en", fs::copy_options::recursive);
+#endif
     std::ofstream(root / "X-Speech-Gen.json") << R"({
+        "model": "phonon-31m-en", "language": "fr", "voice": null,
         "radio_profile": "faa", "model_load": "first_use",
         "model_unload": "inactivity", "model_idle_minutes": 12
     })";
-    setenv("XSG_MODEL_ROOT", argv[4], 1);
-    load(1, argv[1], root / "64/lin.xpl");
-    load(2, argv[2], root / "diagnostic/64/lin.xpl");
+    const auto engine_preferences = root / "X-Speech-Gen-engine.json";
+    std::ofstream(engine_preferences) << R"({"enabled":false,"cpu_threads":1})";
+    load(1, argv[1], root / "64" / fs::u8path(argv[1]).filename());
+    require(plugins[1].window.right - plugins[1].window.left == 660 && provider_minimum_width == 480,
+        "Provider window must open at 660 and keep a minimum width of 480");
+    plugins[3].enabled = true;
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        pump();
+        require(request(3, make_request(XSG_GET_STATUS)).ready == 0, "Persistently disabled provider became ready");
+#ifdef __linux__
+        require(find_worker_pid() < 0, "Persistently disabled provider spawned a helper");
+#endif
+        std::this_thread::sleep_for(5ms);
+    }
+    current = 1;
+    plugins[1].disable();
+    fs::remove(engine_preferences);
+    require(plugins[1].enable() == 1, "Could not enable the provider after restoring its startup setting");
+    load(2, argv[2], root / "diagnostic/64" / fs::u8path(argv[2]).filename());
     require(plugins[1].menu_entry == "Settings", "Provider menu entry must be Settings");
     plugins[3].enabled = plugins[4].enabled = true;
     if (argc == 6) check_locales(argv[5]);
@@ -342,20 +482,6 @@ int main(int argc, char** argv) {
         results[sera.request_id].status == XSG_OK &&
         results[sera.request_id].samples != results[first.request_id].samples, "Saved FAA default or SERA override ignored");
 
-    auto worker_pid = [] {
-        pid_t child = -1;
-        for (const auto& task : fs::directory_iterator("/proc/self/task")) {
-            std::ifstream children(task.path() / "children");
-            pid_t candidate;
-            while (children >> candidate) {
-                std::error_code error;
-                const auto executable = fs::read_symlink(fs::path("/proc") / std::to_string(candidate) / "exe", error);
-                if (!error && executable.filename() == "xsg-engine") child = candidate;
-            }
-        }
-        require(child > 0, "No worker PID");
-        return child;
-    };
     std::string longer;
     for (int i = 0; i < 16; ++i) longer += "Hold short of runway {runway:09L}. ";
     speak.delivery = XSG_STREAM;
@@ -368,6 +494,12 @@ int main(int argc, char** argv) {
     wait_for([&] { return results[cancel_test.request_id].done; }, "Cancellation did not finish");
     require(results[cancel_test.request_id].status == XSG_CANCELLED, "Wrong cancelled status");
 
+#ifdef __linux__
+    auto worker_pid = [] {
+        const auto child = find_worker_pid();
+        require(child > 0, "No worker PID");
+        return child;
+    };
     const auto interrupted = request(3, speak);
     require(interrupted.status == XSG_OK, "Recovery request rejected");
     results[interrupted.request_id].owner = 3;
@@ -392,14 +524,23 @@ int main(int argc, char** argv) {
              "No recovery after cancellation timeout");
     require(results[stalled.request_id].status == XSG_CANCELLED &&
             results[waiting.request_id].status == XSG_ENGINE_LOST, "Incorrect per-client timeout status");
+#endif
 
     for (int id : {2, 1}) {
         current = id;
         plugins[id].disable();
         plugins[id].enabled = false;
         plugins[id].stop();
+#ifdef _WIN32
+        FreeLibrary(static_cast<HMODULE>(plugins[id].module));
+#else
         dlclose(plugins[id].module);
+#endif
     }
+#ifdef __linux__
+    if (argc == 6) check_clipboard();
+#endif
     fs::remove_all(root);
-    std::cout << "Loaded both modules, tested SDK callbacks, two clients and worker recovery\n";
+    std::cout << "Loaded both modules and tested SDK callbacks and two clients\n";
+    return 0;
 }

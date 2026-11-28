@@ -36,7 +36,7 @@ void stop() {
     if (player) player->finish(false);
 }
 void draw() {
-    ImGui::InputTextMultiline(ui.label("diagnostic.text"), &text, {-1, 110});
+    window->edit_text(ui.label("diagnostic.text"), text, 110);
     ImGui::Checkbox(ui.label("activity.stream"), &stream);
     const char* profiles[] = {ui.text("diagnostic.use_provider"), ui.text("radio.sera"), ui.text("radio.faa")};
     ImGui::Combo(ui.label("diagnostic.profile"), &radio_profile, profiles, IM_ARRAYSIZE(profiles));
@@ -91,9 +91,10 @@ PLUGIN_API int XPluginEnable() {
         if (provider == XPLM_NO_PLUGIN_ID) root = root.parent_path() / "X-Speech-Gen";
         locale_root = root;
         locale_preferences = xsg::interface_preferences_path();
-        ui.load(root, xsg::read_interface_language(locale_preferences));
         message.clear();
         window = std::make_unique<xsg::Window>(draw, 490, 310, root / "NotoSans-Regular.ttf");
+        window->load_locale(ui, root, xsg::read_interface_language(locale_preferences));
+        window->include_glyphs(text);
         player = std::make_unique<xsg::Player>();
         menu_item = XPLMAppendMenuItem(XPLMFindPluginsMenu(), ui.text("diagnostic.title"), nullptr, 0);
         menu = XPLMCreateMenu(ui.text("diagnostic.title"), XPLMFindPluginsMenu(), menu_item, show, nullptr);
@@ -107,7 +108,7 @@ PLUGIN_API int XPluginEnable() {
 PLUGIN_API void XPluginReceiveMessage(XPLMPluginID sender, int kind, void* data) {
     if (sender != service() || !player) return;
     if (kind == xsg::locale_changed_message) {
-        ui.load(locale_root, xsg::read_interface_language(locale_preferences));
+        window->load_locale(ui, locale_root, xsg::read_interface_language(locale_preferences));
         message.clear();
         const auto title = ui.text("diagnostic.title");
         XPLMSetMenuItemName(XPLMFindPluginsMenu(), menu_item, title, 0);

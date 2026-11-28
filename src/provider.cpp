@@ -1,3 +1,4 @@
+#include "clipboard.hpp"
 #include "locale.hpp"
 #include "player.hpp"
 #include "plugin.hpp"
@@ -19,8 +20,12 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <fstream>
+#include <future>
 #include <memory>
 #include <map>
+#include <optional>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -31,6 +36,10 @@ constexpr int local_client = -100;
 using Clock = std::chrono::steady_clock;
 constexpr auto card_flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY;
 constexpr ImVec4 primary_button{0.16f, 0.36f, 0.57f, 1.f};
+constexpr ImU32 status_green = IM_COL32(135, 211, 164, 255);
+constexpr ImU32 status_amber = IM_COL32(230, 187, 130, 255);
+constexpr ImU32 status_gray = IM_COL32(137, 147, 159, 255);
+constexpr ImU32 status_red = IM_COL32(234, 146, 147, 255);
 
 struct SpokenLanguage {
     const char* code;
@@ -50,6 +59,109 @@ const char* model_key(const std::string& id) {
     if (id == "phonon-40m-en") return "model.en40";
     if (id == "phonon-40m-multilingual") return "model.multi";
     return "voice.model";
+}
+
+std::string local_time(std::chrono::system_clock::time_point point) {
+    const auto time = std::chrono::system_clock::to_time_t(point);
+    char label[16]{};
+    std::tm local{};
+#ifdef _WIN32
+    if (localtime_s(&local, &time) == 0)
+#else
+    if (localtime_r(&time, &local))
+#endif
+        std::strftime(label, sizeof(label), "%H:%M:%S", &local);
+    return label;
+}
+
+const char* model_state_key(ModelState state) {
+    if (state == ModelState::Ready) return "models.ready";
+    if (state == ModelState::Loading) return "models.loading";
+    return "models.unloaded";
+}
+
+const char* engine_state_key(const EngineStatus& engine) {
+    if (engine.mode == EngineMode::Disabled) return "engine.disabled";
+    if (engine.mode == EngineMode::Suspended) return "engine.suspended";
+    if (engine.restarting) return "engine.restarting";
+    if (engine.sleeping) return "engine.sleeping";
+    if (engine.failure != EngineFailure::None) return "engine.unavailable";
+    return engine.ready ? "status.ready" : "engine.starting";
+}
+
+const char* engine_failure_key(EngineFailure failure) {
+    switch (failure) {
+    case EngineFailure::Launch: return "engine.retry_launch";
+    case EngineFailure::Connection: return "engine.retry_connection";
+    case EngineFailure::Timeout: return "engine.retry_timeout";
+    case EngineFailure::Internal: return "engine.internal_failure";
+    case EngineFailure::None: return nullptr;
+    }
+    return nullptr;
+}
+
+struct EnginePreferences {
+    bool enabled = true;
+    unsigned threads = 2;
+};
+
+EnginePreferences read_engine_preferences(const fs::path& path, unsigned available) {
+    EnginePreferences result{true, std::min(2u, available)};
+    std::ifstream file(path, std::ios::binary);
+    char bytes[1024];
+    if (!file || file.read(bytes, sizeof(bytes)) || !file.eof() || file.bad()) return result;
+    const auto json = Json::parse(bytes, bytes + file.gcount(), nullptr, false);
+    if (!json.is_object()) return result;
+    if (const auto saved = json.find("enabled"); saved != json.end() && saved->is_boolean())
+        result.enabled = saved->get<bool>();
+    if (const auto saved = json.find("cpu_threads"); saved != json.end() && saved->is_number_unsigned())
+        result.threads = static_cast<unsigned>(std::clamp(saved->get<std::uint64_t>(), std::uint64_t(1), std::uint64_t(available)));
+    return result;
+}
+
+bool save_engine_preferences(const fs::path& path, EnginePreferences preferences) {
+    auto temporary = path;
+    temporary += ".tmp";
+    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+    file << Json{{"enabled", preferences.enabled}, {"cpu_threads", preferences.threads}}.dump(2) << '\n';
+    file.close();
+    std::error_code error;
+    if (file) {
+        fs::rename(temporary, path, error);
+        if (!error) return true;
+    }
+    fs::remove(temporary, error);
+    return false;
+}
+
+void status_line(const char* label, ImU32 color) {
+    const auto pos = ImGui::GetCursorScreenPos();
+    const float height = ImGui::GetTextLineHeight();
+    ImGui::GetWindowDrawList()->AddCircleFilled({pos.x + 4.f, pos.y + height / 2}, 3.5f, color);
+    ImGui::Dummy({8.f, height});
+    ImGui::SameLine(0.f, 6.f);
+    ImGui::TextWrapped("%s", label);
+}
+
+void status_heading(Window& window, const char* heading, const char* label, ImU32 color) {
+    const auto room = ImGui::GetContentRegionAvail().x;
+    const auto right = ImGui::GetCursorPosX() + room;
+    window.section_heading(heading);
+    const auto width = ImGui::CalcTextSize(label).x + 14.f;
+    if (ImGui::GetItemRectSize().x + width + ImGui::GetStyle().ItemSpacing.x <= room)
+        ImGui::SameLine(right - width);
+    status_line(label, color);
+}
+
+void same_line_if_fits(float width) {
+    const auto right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + width <= right)
+        ImGui::SameLine();
+}
+
+bool next_action_button(const char* label) {
+    same_line_if_fits(ImGui::CalcTextSize(label, nullptr, true).x + 2 * ImGui::GetStyle().FramePadding.x);
+    return ImGui::Button(label);
 }
 
 struct RequestActivity {
@@ -86,12 +198,14 @@ public:
 private:
     void load_profile();
     void draw_settings(bool ready);
+    void draw_engine_settings();
     void draw_models_folder(bool ready);
     void draw_model_settings(bool ready);
     void apply_unload_policy();
     void schedule_preload();
     void draw_test(bool ready);
     void draw_activity();
+    void draw_diagnostic();
     void apply_interface_language();
     void draw_listen(LocalAction action, bool ready);
     void start_local(LocalAction action);
@@ -100,13 +214,21 @@ private:
     std::unique_ptr<Player> player;
     std::map<std::uint64_t, RequestActivity> owners;
     std::deque<std::pair<std::uint64_t, RequestActivity>> activity;
+    std::map<XPLMPluginID, std::string> clients;
+    std::future<bool> clipboard_copy;
+    std::optional<bool> clipboard_result;
     XPLMMenuID menu = nullptr;
     int menu_item = -1;
     int settings_item = -1;
-    fs::path locale_root, locale_preferences;
+    fs::path locale_root, locale_preferences, engine_preferences_path;
+    const unsigned available_threads = std::max(1u, std::thread::hardware_concurrency());
+    EnginePreferences engine_preferences;
+    bool engine_preferences_failed = false;
+    int xplane_version = 0, sdk_version = 0;
     int interface_language = 0, requested_language = 0;
     bool language_save_failed = false;
     std::string model = default_model, language = "en", voice = "default";
+    std::string pending_model;
     std::string search, prepared, info, voice_info;
     std::string folder_draft, folder_feedback;
     std::string text = "Maintain {speed:300} knots. Contact tower on {frequency:118.050}.";
@@ -120,6 +242,7 @@ private:
     std::uint64_t catalog_revision = 0;
     std::uint64_t local_request = 0;
     LocalAction local_action = LocalAction::Pronunciation;
+    bool cancelling_preview = false;
     int test_profile = XSG_DEFAULT_RADIO_PROFILE, activity_filter = 0;
 
     Json options() const {
@@ -164,13 +287,19 @@ void Provider::enable() {
     locale_root = root;
     locale_preferences = interface_preferences_path();
     interface_language = requested_language = read_interface_language(locale_preferences);
-    ui.load(root, interface_language);
     auto models = root;
     if (const char* override_root = std::getenv("XSG_MODEL_ROOT")) models = fs::u8path(override_root);
-    window = std::make_unique<Window>([this] { draw(); }, 660, 610, root / "NotoSans-Regular.ttf", true);
+    window = std::make_unique<Window>([this] { draw(); }, 660, 610, root / "NotoSans-Regular.ttf", true, 480);
+    window->load_locale(ui, root, interface_language);
     player = std::make_unique<Player>();
     auto preferences = fs::u8path(prefs).parent_path() / "X-Speech-Gen.json";
-    service = std::make_unique<Service>(std::move(executable), std::move(models), preferences, Service::default_idle_timeout, ui.engine_strings());
+    engine_preferences_path = preferences.parent_path() / "X-Speech-Gen-engine.json";
+    engine_preferences = read_engine_preferences(engine_preferences_path, available_threads);
+    XPLMHostApplicationID host{};
+    XPLMGetVersions(&xplane_version, &sdk_version, &host);
+    service = std::make_unique<Service>(std::move(executable), std::move(models), preferences,
+        Service::default_idle_timeout, ui.engine_strings(),
+        engine_preferences.enabled ? EngineMode::Enabled : EngineMode::Disabled, engine_preferences.threads);
     accepting = true;
     menu_item = XPLMAppendMenuItem(XPLMFindPluginsMenu(), "X-Speech Gen", nullptr, 0);
     menu = XPLMCreateMenu("X-Speech Gen", XPLMFindPluginsMenu(), menu_item, menu_click, this);
@@ -206,22 +335,27 @@ void Provider::request(XPLMPluginID client, XsgRequest& input) {
         if (it != owners.end()) it->second.cancelled = true;
     }
     if (status == XSG_OK && input.operation == XSG_SPEAK) {
-        char name[256]{}, time[16]{};
+        char name[256]{};
         XPLMGetPluginInfo(client, name, nullptr, nullptr, nullptr);
-        const auto now = std::time(nullptr);
-        if (const auto* local = std::localtime(&now)) std::strftime(time, sizeof(time), "%H:%M:%S", local);
+        clients.insert_or_assign(client, name);
         owners.emplace(input.request_id, RequestActivity{client,
-            *name ? std::string(name) : ui.format("activity.client", {{"id", std::to_string(client)}}), time, input.delivery, accepted});
+            *name ? std::string(name) : ui.format("activity.client", {{"id", std::to_string(client)}}),
+            local_time(std::chrono::system_clock::now()), input.delivery, accepted});
     }
 }
 
 void Provider::load_profile() {
-    if (!profile_loaded && service->ready()) {
+    if (!service->ready()) return;
+    if (!profile_loaded) {
         const auto saved = service->profile();
         if (saved.is_object()) {
-            model = saved.value("model", model);
-            language = saved.value("language", language);
-            voice = saved.value("voice", voice);
+            const auto load_string = [&](const char* key, std::string& setting) {
+                const auto value = saved.find(key);
+                if (value != saved.end() && value->is_string()) setting = value->get<std::string>();
+            };
+            load_string("model", model);
+            load_string("language", language);
+            load_string("voice", voice);
             faa = saved.contains("radio_profile") && saved["radio_profile"] == "faa";
             if (saved.contains("model_load") && saved["model_load"] == "activation")
                 load_policy = LoadPolicy::Activation;
@@ -241,17 +375,28 @@ void Provider::load_profile() {
     catalog_revision = revision;
     catalog_cache = service->catalog();
     folder_draft = service->models_folder().path;
+    window->include_glyphs(folder_draft);
     folder_feedback.clear();
     const auto previous = options();
     const auto& models = catalog_cache.at("models");
     const auto available = [](const Json& entry) { return entry.value("available", false); };
-    const auto selected = std::find_if(models.begin(), models.end(), [&](const Json& entry) {
+    if (!pending_model.empty() && std::none_of(models.begin(), models.end(), [&](const Json& entry) {
+        return available(entry) && entry.value("id", "") == pending_model;
+    })) pending_model.clear();
+    auto selected = std::find_if(models.begin(), models.end(), [&](const Json& entry) {
         return available(entry) && entry.value("id", "") == model;
     });
     if (selected == models.end()) {
-        const auto first = std::find_if(models.begin(), models.end(), available);
-        if (first != models.end()) {
-            model = first->at("id").get<std::string>();
+        selected = std::find_if(models.begin(), models.end(), available);
+        if (selected != models.end()) {
+            model = selected->at("id").get<std::string>();
+            language = "en";
+            voice = "default";
+        }
+    }
+    if (selected != models.end()) {
+        const auto& supported = selected->at("languages");
+        if (std::find(supported.begin(), supported.end(), language) == supported.end()) {
             language = "en";
             voice = "default";
         }
@@ -284,15 +429,13 @@ void Provider::schedule_preload() {
 
 void Provider::apply_interface_language() {
     if (requested_language == interface_language) return;
-    Locale translated;
-    translated.load(locale_root, requested_language);
     language_save_failed = !save_interface_language(locale_preferences, requested_language);
     if (language_save_failed) {
         requested_language = interface_language;
         return;
     }
     interface_language = requested_language;
-    ui = std::move(translated);
+    window->load_locale(ui, locale_root, interface_language);
     service->set_ui_strings(ui.engine_strings());
     info.clear();
     voice_info.clear();
@@ -317,15 +460,22 @@ void Provider::poll() {
             if (event.id != local_request) continue;
             auto& feedback = local_action == LocalAction::Voice ? voice_info : info;
             if (event.kind == XSG_AUDIO) player->append(event.samples.data(), event.samples.size());
-            else if (event.kind == prepared_event || event.kind == preview_event) {
+            else if (event.kind == preview_event || (event.kind == XSG_DONE && local_action == LocalAction::Pronunciation)) {
+                if (!cancelling_preview && event.status == XSG_OK) prepared = event.detail;
+                else if (event.status != XSG_OK && !(cancelling_preview && event.status == XSG_CANCELLED))
+                    feedback = event.detail.empty() ? ui.text(status_key(event.status)) : event.detail;
+                local_request = 0;
+                cancelling_preview = false;
+            } else if (event.kind == prepared_event) {
                 if (event.status == XSG_OK && local_action != LocalAction::Voice) prepared = event.detail;
                 if (event.status != XSG_OK) feedback = event.detail.empty() ? ui.text(status_key(event.status)) : event.detail;
-                if (event.kind == preview_event) local_request = 0;
             } else {
                 player->finish(event.status == XSG_OK);
                 local_request = 0;
                 if (event.status != XSG_OK) feedback = event.detail.empty() ? ui.text(status_key(event.status)) : event.detail;
             }
+            if ((event.kind == prepared_event || event.kind == preview_event) && event.status == XSG_OK)
+                window->include_glyphs(prepared);
             continue;
         }
         const auto found = owners.find(event.id);
@@ -375,7 +525,8 @@ void Provider::draw_listen(LocalAction action, bool ready) {
     const bool stopping = local_action == action && (local_request || playing);
     ImGui::BeginDisabled(!stopping && (!ready || local_request || playing));
     if (!stopping) ImGui::PushStyleColor(ImGuiCol_Button, primary_button);
-    const bool clicked = ImGui::Button(stopping ? ui.label("voice.stop") : ui.label("voice.listen"));
+    const char* listen_key = action == LocalAction::Voice ? "voice.listen_default" : "voice.listen";
+    const bool clicked = ImGui::Button(ui.label(stopping ? "voice.stop" : listen_key));
     if (!stopping) ImGui::PopStyleColor();
     if (clicked) {
         if (stopping) {
@@ -398,7 +549,6 @@ void Provider::draw_models_folder(bool ready) {
     if (ImGui::BeginChild("models-folder", {}, card_flags)) {
         const auto folder = service->models_folder();
         window->section_heading(ui.text("folder.title"));
-        if (!folder.path.empty()) ImGui::TextWrapped("%s", folder.path.c_str());
         const auto change = [&](ModelsAction action) {
             const auto status = service->configure_models(action, action == ModelsAction::Apply ? folder_draft : "");
             folder_feedback = status == XSG_OK ? "" :
@@ -406,19 +556,20 @@ void Provider::draw_models_folder(bool ready) {
         };
         ImGui::BeginDisabled(!ready || service->busy());
         ImGui::SetNextItemWidth(-1);
-        ImGui::InputTextWithHint("##models-path", ui.text("folder.hint"), &folder_draft);
+        window->edit_text("##models-path", folder_draft, 0, ui.text("folder.hint"));
         ImGui::BeginDisabled(folder_draft.empty() || folder_draft == folder.path);
         if (ImGui::Button(ui.label("folder.apply"))) change(ModelsAction::Apply);
         ImGui::EndDisabled();
 #ifdef _WIN32
-        ImGui::SameLine();
-        if (ImGui::Button(ui.label("folder.browse"))) change(ModelsAction::Browse);
+        if (next_action_button(ui.label("folder.browse"))) change(ModelsAction::Browse);
 #endif
-        ImGui::SameLine();
-        if (ImGui::Button(ui.label("folder.rescan"))) change(ModelsAction::Rescan);
-        ImGui::SameLine();
-        if (ImGui::Button(ui.label("folder.reset"))) change(ModelsAction::Default);
+        if (next_action_button(ui.label("folder.rescan"))) change(ModelsAction::Rescan);
+        if (next_action_button(ui.label("folder.reset"))) change(ModelsAction::Default);
         ImGui::EndDisabled();
+        if (!folder.path.empty() && folder_draft != folder.path) {
+            const auto active = ui.format("folder.active", {{"path", folder.path}});
+            ImGui::TextWrapped("%s", active.c_str());
+        }
         if (folder.pending) ImGui::TextDisabled("%s", ui.text("folder.pending"));
         else if (!folder_feedback.empty()) ImGui::TextWrapped("%s", folder_feedback.c_str());
         else if (!folder.error.empty()) ImGui::TextWrapped("%s", folder.error.c_str());
@@ -431,31 +582,105 @@ void Provider::draw_models_folder(bool ready) {
     ImGui::EndChild();
 }
 
+void Provider::draw_engine_settings() {
+    if (ImGui::BeginChild("engine-settings", {}, card_flags)) {
+        const auto engine = service->engine_status();
+        const bool enabled = engine.mode != EngineMode::Disabled;
+        const bool suspended = engine.mode == EngineMode::Suspended;
+        const auto color = !enabled || suspended || engine.sleeping ? status_gray :
+            engine.failure != EngineFailure::None ? status_red : engine.ready && !engine.restarting ? status_green : status_amber;
+        std::string status = ui.text(engine_state_key(engine));
+        if (engine.ready && !engine.sleeping) status += " · Phonon";
+        status_heading(*window, ui.text("diagnostic.engine"), status.c_str(), color);
+        if (const auto* detail = engine_failure_key(engine.failure))
+            ImGui::TextWrapped("%s", ui.text(detail));
+        const bool idle = !local_request && !player->playing() && owners.empty();
+        ImGui::BeginDisabled(!idle || !engine.can_change_mode);
+        bool requested = enabled;
+        if (ImGui::Checkbox(ui.label("engine.enabled"), &requested) &&
+            service->set_engine_mode(requested ? EngineMode::Enabled : EngineMode::Disabled)) {
+            engine_preferences.enabled = requested;
+            engine_preferences_failed = !save_engine_preferences(engine_preferences_path, engine_preferences);
+        }
+        ImGui::BeginDisabled(!enabled);
+        if (next_action_button(ui.label(suspended ? "engine.resume" : "engine.suspend")))
+            service->set_engine_mode(suspended ? EngineMode::Enabled : EngineMode::Suspended);
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(!engine.can_restart);
+        if (next_action_button(ui.label("engine.restart"))) service->restart_engine();
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+
+        ImGui::BeginDisabled(!enabled || suspended || engine.restarting || !idle);
+        ImGui::TextUnformatted(ui.text("engine.threads"));
+        ImGui::SetNextItemWidth(180.f);
+        const auto threads_label = std::to_string(engine_preferences.threads);
+        if (ImGui::BeginCombo("##cpu-threads", threads_label.c_str())) {
+            for (unsigned threads = 1; threads <= available_threads; ++threads) {
+                if (ImGui::Selectable(std::to_string(threads).c_str(), threads == engine_preferences.threads)) {
+                    engine_preferences.threads = threads;
+                    service->set_engine_threads(threads);
+                    engine_preferences_failed = !save_engine_preferences(engine_preferences_path, engine_preferences);
+                }
+            }
+            ImGui::EndCombo();
+        }
+        const auto available = ui.format("engine.threads_available", {{"count", std::to_string(available_threads)}});
+        same_line_if_fits(ImGui::CalcTextSize(available.c_str()).x);
+        ImGui::TextWrapped("%s", available.c_str());
+        ImGui::TextWrapped("%s", ui.text("engine.threads_hint"));
+        ImGui::EndDisabled();
+        if (engine_preferences_failed) ImGui::TextWrapped("%s", ui.text("error.preferences"));
+    }
+    ImGui::EndChild();
+}
+
 void Provider::draw_model_settings(bool ready) {
     if (ImGui::BeginChild("model-settings", {}, card_flags)) {
-        window->section_heading(ui.text("models.title"));
+        const auto room = ImGui::GetContentRegionAvail().x;
+        const auto status = service->model_status();
+        const bool loaded = status.state == ModelState::Ready;
+        const auto label = loaded ? ui.format("models.loaded_name", {{"model", ui.text(model_key(status.loaded_model))}}) :
+            ui.text(model_state_key(status.state));
+        status_heading(*window, ui.text("models.title"), label.c_str(), status.state == ModelState::Loading ?
+            status_amber : loaded ? status_green : status_gray);
         ImGui::BeginDisabled(!ready || local_request || player->playing());
+        ImGui::TextUnformatted(ui.text("voice.model"));
+        ImGui::SetNextItemWidth(-1);
         if (catalog_cache.is_object()) {
-            ImGui::TextUnformatted(ui.text("voice.model"));
-            ImGui::SetNextItemWidth(-1);
-            if (ImGui::BeginCombo("##model", ui.text(model_key(model)))) {
-                for (const auto& entry : catalog_cache.at("models")) {
+            const auto& candidate = pending_model.empty() ? model : pending_model;
+            const auto& models = catalog_cache.at("models");
+            if (ImGui::BeginCombo("##model", ui.text(model_key(candidate)))) {
+                for (const auto& entry : models) {
                     if (!entry.value("available", false)) continue;
                     const auto id = entry.value("id", "");
-                    if (ImGui::Selectable(ui.label(model_key(id)), id == model) && id != model) {
-                        model = id;
+                    if (ImGui::Selectable(ui.label(model_key(id)), id == candidate))
+                        pending_model = id == model ? std::string{} : id;
+                }
+                ImGui::EndCombo();
+            }
+            if (!pending_model.empty()) {
+                const auto selected = std::find_if(models.begin(), models.end(), [&](const Json& entry) {
+                    return entry.value("available", false) && entry.value("id", "") == pending_model;
+                });
+                ImGui::BeginDisabled(selected == models.end() || service->busy() || !owners.empty());
+                ImGui::PushStyleColor(ImGuiCol_Button, primary_button);
+                if (ImGui::Button(ui.label("models.use")) && selected != models.end()) {
+                    model = std::exchange(pending_model, {});
+                    const auto& supported = selected->at("languages");
+                    if (std::find(supported.begin(), supported.end(), language) == supported.end()) {
                         language = "en";
                         voice = "default";
                     }
                 }
-                ImGui::EndCombo();
+                ImGui::PopStyleColor();
+                ImGui::EndDisabled();
             }
-        }
+        } else if (ImGui::BeginCombo("##model", "—")) ImGui::EndCombo();
 
         const auto load_labels = std::array{ui.text("models.first_use"), ui.text("models.activation")};
         const auto unload_labels = std::array{ui.text("models.after_use"), ui.text("models.deactivation"),
                                              ui.text("models.inactivity")};
-        const float room = ImGui::GetContentRegionAvail().x;
         const float gap = ImGui::GetStyle().ItemSpacing.x;
         const bool two_columns = room >= 430.0f;
         const float column = (room - gap) / 2;
@@ -481,25 +706,20 @@ void Provider::draw_model_settings(bool ready) {
             if (ImGui::IsItemDeactivatedAfterEdit()) idle_minutes = idle_minutes_draft;
         }
         ImGui::EndDisabled();
-        const auto model_status = service->model_status();
-        const char* state = model_status.state == ModelState::Loading ? "models.loading" :
-            model_status.state == ModelState::Ready ? "models.ready" : "models.unloaded";
-        ImGui::TextUnformatted(ui.text(state));
-        if (!model_status.error.empty()) ImGui::TextWrapped("%s", model_status.error.c_str());
+        if (!status.error.empty()) ImGui::TextWrapped("%s", status.error.c_str());
     }
     ImGui::EndChild();
 }
 
 void Provider::draw_settings(bool ready) {
-    const char* choices[] = {ui.text("interface.auto"), "English", "Français", "Español"};
-    ImGui::Combo(ui.label("interface.language"), &requested_language, choices, IM_ARRAYSIZE(choices));
-    if (language_save_failed) ImGui::TextWrapped("%s", ui.text("error.preferences"));
+    draw_engine_settings();
+    ready = ready && service->ready();
     const auto original = settings();
     draw_model_settings(ready);
     draw_models_folder(ready);
-    ImGui::BeginDisabled(!ready || local_request || player->playing());
     if (ImGui::BeginChild("voice-settings", {}, card_flags)) {
         window->section_heading(ui.text("voice.title"));
+        ImGui::BeginDisabled(!ready || local_request || player->playing());
         if (catalog_cache.is_object()) {
             ImGui::BeginDisabled(model != "phonon-40m-multilingual");
             if (ImGui::BeginCombo(ui.label("voice.language"), ui.text(selected_language().name))) {
@@ -512,35 +732,38 @@ void Provider::draw_settings(bool ready) {
                 ImGui::EndCombo();
             }
             ImGui::EndDisabled();
-            std::string current = ui.text("voice.default");
-            for (const auto& entry : catalog_cache.at("voices"))
-                if (entry.value("voice_id", "") == voice) current = entry.value("name", "");
-            if (ImGui::BeginCombo(ui.label("voice.selection"), current.c_str())) {
-                ImGui::InputTextWithHint("##voice-search", ui.text("voice.search"), &search);
+            const auto& voices = catalog_cache.at("voices");
+            const auto selected = voice == "default" ? voices.end() :
+                std::find_if(voices.begin(), voices.end(), [&](const auto& entry) {
+                    return entry.value("voice_id", "") == voice;
+                });
+            const std::string current_voice_name = selected == voices.end() ?
+                ui.text("voice.default") : selected->value("name", "");
+            if (ImGui::BeginCombo(ui.label("voice.selection"), current_voice_name.c_str())) {
+                window->edit_text("##voice-search", search, 0, ui.text("voice.search"));
                 if (ImGui::Selectable(ui.label("voice.default"), voice == "default")) voice = "default";
                 auto folded = [](std::string value) {
                     for (auto& ch : value) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
                     return value;
                 };
                 const auto query = folded(search);
-                for (const auto& entry : catalog_cache.at("voices")) {
+                for (const auto& entry : voices) {
                     if (entry.value("language", "") != language) continue;
                     const auto name = entry.value("name", "") + " (" + entry.value("locale", "") + ")";
-                    if (folded(name).find(query) == std::string::npos) continue;
                     const auto id = entry.value("voice_id", "");
+                    if (folded(name).find(query) == std::string::npos && folded(id).find(query) == std::string::npos)
+                        continue;
                     if (ImGui::Selectable((name + "###" + id).c_str(), id == voice)) voice = id;
                 }
                 ImGui::EndCombo();
             }
+        } else {
+            if (ImGui::BeginCombo(ui.label("voice.language"), "—")) ImGui::EndCombo();
+            if (ImGui::BeginCombo(ui.label("voice.selection"), "—")) ImGui::EndCombo();
         }
-    }
-    ImGui::EndChild();
-    ImGui::EndDisabled();
-
-    if (ImGui::BeginChild("voice-preview", {}, card_flags)) {
-        window->section_heading(ui.text("voice.preview"));
-        ImGui::TextWrapped("%s", selected_language().sample);
+        ImGui::EndDisabled();
         draw_listen(LocalAction::Voice, ready);
+        ImGui::TextWrapped("%s", ui.text("voice.default_help"));
     }
     ImGui::EndChild();
 
@@ -554,6 +777,14 @@ void Provider::draw_settings(bool ready) {
         ImGui::TextWrapped("%s", ui.text("radio.hint"));
         const auto error = service->preferences_error();
         if (!error.empty()) ImGui::TextWrapped("%s", error.c_str());
+    }
+    ImGui::EndChild();
+    if (ImGui::BeginChild("interface-settings", {}, card_flags)) {
+        window->section_heading(ui.text("interface.language"));
+        const char* choices[] = {ui.text("interface.auto"), "English", "Français", "Español"};
+        ImGui::SetNextItemWidth(-1);
+        ImGui::Combo("##interface.language", &requested_language, choices, IM_ARRAYSIZE(choices));
+        if (language_save_failed) ImGui::TextWrapped("%s", ui.text("error.preferences"));
     }
     ImGui::EndChild();
     auto updated = settings();
@@ -574,7 +805,7 @@ void Provider::draw_settings(bool ready) {
 void Provider::draw_test(bool ready) {
     if (ImGui::BeginChild("pronunciation-card", {}, card_flags)) {
         window->section_heading(ui.text("test.title"));
-        ImGui::BeginDisabled(local_request != 0);
+        ImGui::BeginDisabled(!ready || local_request != 0);
         const char* profiles[] = {faa ? ui.text("radio.inherit_faa") : ui.text("radio.inherit_sera"),
                                   ui.text("radio.sera"), ui.text("radio.faa")};
         if (ImGui::Combo(ui.label("test.profile"), &test_profile, profiles, IM_ARRAYSIZE(profiles))) {
@@ -582,17 +813,32 @@ void Provider::draw_test(bool ready) {
             info.clear();
         }
         ImGui::TextUnformatted(ui.text("test.sample"));
-        if (ImGui::InputTextMultiline("##sample", &text, {-1, 92})) {
+        if (window->edit_text("##sample", text, 92)) {
             prepared.clear();
             info.clear();
         }
         ImGui::EndDisabled();
         ImGui::TextUnformatted(ui.text("test.prepared"));
-        if (prepared.empty()) ImGui::TextDisabled("%s", ui.text("test.hint"));
+        const bool preparing = local_request && local_action == LocalAction::Pronunciation;
+        if (preparing) {
+            const auto* state = cancelling_preview ? "test.cancelling" :
+                service->request_queued(local_client, local_request) ? "test.waiting" : "test.preparing";
+            ImGui::TextDisabled("%s", ui.text(state));
+        } else if (prepared.empty()) ImGui::TextDisabled("%s", ui.text("test.hint"));
         else ImGui::TextWrapped("%s", prepared.c_str());
-        ImGui::BeginDisabled(!ready || local_request || player->playing());
-        if (ImGui::Button(ui.label("test.prepare"))) start_local(LocalAction::Pronunciation);
-        ImGui::EndDisabled();
+        if (preparing) {
+            ImGui::BeginDisabled(cancelling_preview);
+            if (ImGui::Button(ui.label("test.cancel"))) {
+                // The request may already have completed on the worker. Discard its result in either case.
+                service->cancel(local_client, local_request);
+                cancelling_preview = true;
+            }
+            ImGui::EndDisabled();
+        } else {
+            ImGui::BeginDisabled(!ready || local_request || player->playing());
+            if (ImGui::Button(ui.label("test.prepare"))) start_local(LocalAction::Pronunciation);
+            ImGui::EndDisabled();
+        }
         ImGui::SameLine();
         draw_listen(LocalAction::Listen, ready);
     }
@@ -600,8 +846,34 @@ void Provider::draw_test(bool ready) {
 }
 
 void Provider::draw_activity() {
+    const auto room = ImGui::GetContentRegionAvail().x;
+    const auto right = ImGui::GetCursorPosX() + room;
     window->section_heading(ui.text("activity.title"));
+    const auto enabled = [](const auto& client) { return XPLMIsPluginEnabled(client.first) != 0; };
+    const auto count = std::count_if(clients.begin(), clients.end(), enabled);
+    const auto client_label = ui.format("activity.clients", {{"count", std::to_string(count)}}) + "###client-list";
+    const auto& style = ImGui::GetStyle();
+    const auto width = ImGui::CalcTextSize(client_label.c_str(), nullptr, true).x + 2 * style.FramePadding.x;
+    if (ImGui::GetItemRectSize().x + width + style.ItemSpacing.x <= room)
+        ImGui::SameLine(right - width);
+    if (ImGui::Button(client_label.c_str())) ImGui::OpenPopup("client-list-popup");
+    const auto corner = ImGui::GetItemRectMax();
+    ImGui::SetNextWindowPos({corner.x, corner.y + 6.f}, ImGuiCond_Appearing, {1.f, 0.f});
+    ImGui::SetNextWindowSizeConstraints({std::min(240.f, room), 0.f}, {std::min(360.f, room), 300.f});
+    if (ImGui::BeginPopup("client-list-popup")) {
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(1.f, std::min(328.f, room - 24.f)));
+        ImGui::TextDisabled("%s", ui.text(count ? "activity.clients_help" : "activity.clients_empty"));
+        for (const auto& client : clients) {
+            if (!enabled(client)) continue;
+            const auto& [id, name] = client;
+            ImGui::TextWrapped("%s", name.empty() ?
+                ui.format("activity.client", {{"id", std::to_string(id)}}).c_str() : name.c_str());
+        }
+        ImGui::PopTextWrapPos();
+        ImGui::EndPopup();
+    }
     const char* modes[] = {ui.text("activity.all"), ui.text("activity.stream"), ui.text("activity.complete")};
+    ImGui::SetNextItemWidth(std::min(220.f, room));
     ImGui::Combo(ui.label("activity.mode"), &activity_filter, modes, IM_ARRAYSIZE(modes));
     bool visible = false;
     for (const auto& entry : activity) {
@@ -651,10 +923,101 @@ void Provider::draw_activity() {
     else ImGui::TextWrapped("%s", ui.text("activity.hint"));
 }
 
+void Provider::draw_diagnostic() {
+    const auto engine = service->engine_status();
+    const auto model_status = service->model_status();
+    std::string engine_label = ui.text(engine_state_key(engine));
+    if (const auto* detail = engine_failure_key(engine.failure)) engine_label += std::string(" · ") + ui.text(detail);
+    const auto* loaded_model = model_status.state == ModelState::Ready ?
+        ui.text(model_key(model_status.loaded_model)) : "—";
+    const bool storage_failed = engine_preferences_failed || language_save_failed || !service->preferences_error().empty();
+    std::string engine_version;
+    if (!engine.phonon_version.empty()) engine_version = "Phonon " + engine.phonon_version;
+    if (!engine.version.empty()) {
+        if (!engine_version.empty()) engine_version += " · ";
+        engine_version += "xsg-engine " + engine.version;
+    }
+    const std::pair<const char*, std::string> fields[] = {
+        {"X-Speech Gen", XSG_VERSION},
+        {"X-Plane / SDK", std::to_string(xplane_version) + " / " + std::to_string(sdk_version)},
+        {"ABI", std::to_string(XSG_ABI_VERSION)},
+        {ui.text("diagnostic.engine"), engine_label},
+        {ui.text("diagnostic.engine_version"), engine_version.empty() ? "—" : engine_version},
+        {ui.text("engine.threads"), engine.threads ? std::to_string(engine.threads) : "—"},
+        {ui.text("voice.model"), loaded_model},
+        {ui.text("diagnostic.model_state"), ui.text(model_state_key(model_status.state))},
+        {ui.text("diagnostic.audio"), ui.format("diagnostic.audio_format", {{"rate", std::to_string(XSG_SAMPLE_RATE)}})},
+        {ui.text("diagnostic.settings_storage"), storage_failed ? ui.text("error.preferences") : "OK"}
+    };
+    const auto incidents = service->recent_incidents();
+    const auto incident_lines = [&](const Incident& incident) {
+        const auto* code = incident.status == XSG_ENGINE_LOST ? "XSG_ENGINE_LOST" :
+            incident.status == XSG_TIMEOUT ? "XSG_TIMEOUT" : "XSG_ENGINE_ERROR";
+        const auto* message = incident.source == IncidentSource::Model ? "diagnostic.preload_failed" :
+            incident.source == IncidentSource::Pronunciation ? "diagnostic.preparation_failed" :
+            status_key(incident.status);
+        return std::pair{local_time(incident.time) + " · " + code, ui.text(message)};
+    };
+    if (clipboard_copy.valid() && clipboard_copy.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try { clipboard_result = clipboard_copy.get(); }
+        catch (const std::exception&) { clipboard_result = false; }
+    }
+
+    ImGui::BeginDisabled(clipboard_copy.valid());
+    if (ImGui::Button(ui.label("diagnostic.copy"))) {
+        std::string report;
+        for (const auto& [label, value] : fields) report += std::string(label) + ": " + value + "\n";
+        if (!incidents.empty()) {
+            report += std::string("\n") + ui.text("diagnostic.incidents") + "\n";
+            for (const auto& incident : incidents) {
+                const auto [heading, description] = incident_lines(incident);
+                report += heading + " · " + description + "\n";
+            }
+        }
+        clipboard_result.reset();
+        try {
+            clipboard_copy = std::async(std::launch::async, [report = std::move(report)] {
+                return copy_clipboard_text(report);
+            });
+        } catch (const std::exception&) { clipboard_result = false; }
+    }
+    ImGui::EndDisabled();
+    if (clipboard_result)
+        ImGui::TextWrapped("%s", ui.text(*clipboard_result ? "diagnostic.copied" : "diagnostic.copy_failed"));
+    if (ImGui::BeginChild("diagnostic-state", {}, card_flags)) {
+        window->section_heading(ui.text("diagnostic.state"));
+        const auto label_width = std::min(174.f, ImGui::GetContentRegionAvail().x * 0.44f);
+        if (ImGui::BeginTable("diagnostic-fields", 2, ImGuiTableFlags_NoPadOuterX)) {
+            ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, label_width);
+            ImGui::TableSetupColumn("##value", ImGuiTableColumnFlags_WidthStretch);
+            for (const auto& [label, value] : fields) {
+                ImGui::TableNextColumn();
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                ImGui::TextWrapped("%s", label);
+                ImGui::PopStyleColor();
+                ImGui::TableNextColumn();
+                ImGui::TextWrapped("%s", value.c_str());
+            }
+            ImGui::EndTable();
+        }
+    }
+    ImGui::EndChild();
+
+    if (ImGui::BeginChild("diagnostic-incidents", {}, card_flags)) {
+        window->section_heading(ui.text("diagnostic.incidents"));
+        if (incidents.empty()) ImGui::TextDisabled("%s", ui.text("diagnostic.no_incidents"));
+        for (const auto& incident : incidents) {
+            const auto [heading, description] = incident_lines(incident);
+            ImGui::TextDisabled("%s", heading.c_str());
+            ImGui::TextWrapped("%s", description);
+        }
+    }
+    ImGui::EndChild();
+}
+
 void Provider::draw() {
     load_profile();
     const bool ready = profile_loaded && service->ready();
-    ImGui::TextUnformatted(ready ? (service->busy() ? ui.text("engine.busy") : ui.text("engine.ready")) : ui.text("engine.starting"));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12, 12});
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {10, 6});
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.f);
@@ -683,6 +1046,12 @@ void Provider::draw() {
         if (ImGui::BeginTabItem(ui.label("tab.activity"))) {
             if (ImGui::BeginChild("activity-scroll", {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground))
                 draw_activity();
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(ui.label("tab.diagnostic"))) {
+            if (ImGui::BeginChild("diagnostic-scroll", {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground))
+                draw_diagnostic();
             ImGui::EndChild();
             ImGui::EndTabItem();
         }

@@ -36,13 +36,37 @@ enum class ModelState { Unloaded, Loading, Ready };
 struct ModelStatus {
     ModelState state;
     std::string error;
+    std::string loaded_model;
+};
+
+enum class EngineMode { Enabled, Suspended, Disabled };
+enum class EngineFailure { None, Launch, Connection, Timeout, Internal };
+struct EngineStatus {
+    bool ready;
+    bool restarting;
+    bool can_restart;
+    EngineMode mode;
+    bool sleeping;
+    bool can_change_mode;
+    std::string version;
+    std::string phonon_version;
+    unsigned threads;
+    EngineFailure failure;
+};
+
+enum class IncidentSource { Engine, Model, Synthesis, Pronunciation };
+struct Incident {
+    std::chrono::system_clock::time_point time;
+    IncidentSource source;
+    std::uint32_t status;
 };
 
 class Service {
 public:
     static constexpr auto default_idle_timeout = std::chrono::minutes(5);
     Service(fs::path engine, fs::path root, fs::path preferences = {},
-            std::chrono::milliseconds idle_timeout = default_idle_timeout, Json ui_strings = Json::object());
+            std::chrono::milliseconds idle_timeout = default_idle_timeout, Json ui_strings = Json::object(),
+            EngineMode engine_mode = EngineMode::Enabled, unsigned threads = 2);
     ~Service();
     Service(const Service&) = delete;
     Service& operator=(const Service&) = delete;
@@ -51,11 +75,17 @@ public:
     std::uint32_t submit(int client, std::string text, Json options, std::uint32_t delivery,
                          std::uint64_t& id, bool preview = false);
     std::uint32_t cancel(int client, std::uint64_t id);
+    bool request_queued(int client, std::uint64_t id) const;
     std::vector<Event> drain();
     Json catalog() const;
     std::uint64_t catalog_revision() const;
     ModelsFolder models_folder() const;
     ModelStatus model_status() const;
+    EngineStatus engine_status() const;
+    bool restart_engine();
+    bool set_engine_mode(EngineMode mode);
+    void set_engine_threads(unsigned threads);
+    std::vector<Incident> recent_incidents() const;
     void set_idle_timeout(std::optional<std::chrono::milliseconds> timeout);
     void schedule_preload(Json options);
     std::uint32_t configure_models(ModelsAction action, std::string path = {});

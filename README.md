@@ -10,8 +10,8 @@ GitHub Actions produces build artifacts for the plugins and helper. Use the [pac
 
 1. With X-Plane closed, extract the package and place the `X-Speech-Gen` and `X-Speech-Gen-Diagnostic` folders in `Resources/plugins`.
 2. If the plugin package comes with a separate model archive, extract `X-Speech-Gen-Models-Q8.zip` into `Resources/plugins` and merge its `X-Speech-Gen` folder with the installed one. Check that `Resources/plugins/X-Speech-Gen` contains `models/`, `voices/`, and `voices.jsonl` alongside the plugin files.
-3. Start X-Plane, open **Plugins → X-Speech Gen → Settings**, and select a model, language, and voice. **Voice preview** plays a short phrase using the current selection. Set the default radio profile to **SERA (Europe)** or **FAA (United States)**. X-Plane's preferences folder stores the settings. The initial model is Phonon 40M English with SERA.
-4. Open **Test**, choose whether to use the saved profile for this request, and edit the sample. Select **Preview pronunciation** to inspect the prepared text or **Listen** to hear the result.
+3. Start X-Plane, open **Plugins → X-Speech Gen → Settings**, and select a model, speech language, and default voice. In the **Default Voice** card, select **Listen to voice** to play a short phrase using that voice. Select **Stop** to end playback. Client plugins can request a different voice. Set the default radio profile to **SERA (Europe)** or **FAA (United States)**. X-Plane's preferences folder stores the settings. The initial model is Phonon 40M English with SERA.
+4. Open **Test**, choose whether to use the saved profile for this request, and edit the sample. Select **Preview pronunciation** to inspect the prepared text or **Listen** to hear the result with the default model, language, and voice.
 5. In **X-Speech Gen Diagnostic**, toggle **Streaming** to switch between a stream and a complete buffer. Open **Activity** in the provider to inspect recent client requests. Each entry shows queue time, the delay to the first audio callback and the total time from acceptance, the audio delivered, and any error.
 
 | Gradium model | Languages | Catalog voices | License |
@@ -24,7 +24,7 @@ Complete packages include the shared [Phonon Voices](https://huggingface.co/grad
 
 ### Interface language
 
-In **Settings → Interface language**, select **Follow X-Plane** (the default), **English**, **Français**, or **Español**. This updates both plugins and saves the choice in `X-Speech-Gen-ui.json` in X-Plane’s preferences folder. With **Follow X-Plane** selected, the plugins use the simulator language when enabled.
+In the **Interface language** card at the bottom of **Settings**, select **Follow X-Plane** (the default), **English**, **Français**, or **Español**. This updates both plugins and saves the choice in `X-Speech-Gen-ui.json` in X-Plane’s preferences folder. With **Follow X-Plane** selected, the plugins use the simulator language when enabled.
 
 The voice preview uses the selected **speech** language. Select the multilingual model and a Spanish voice to hear the Spanish sample while using the French interface. Client requests keep their own speech language and radio profile.
 
@@ -32,9 +32,29 @@ Both plugins read UTF-8 JSON files from `Resources/plugins/X-Speech-Gen/locales/
 
 A missing entry uses the English text. If a file is missing or invalid, the plugin records the issue in X-Plane’s `Log.txt` and uses the English fallback. An embedded English catalog is available even when the external English file is missing.
 
+Japanese (`ja.json`), simplified Chinese (`zh.json`), and Korean (`ko.json`) catalogs use compatible system fonts. On Windows, install the matching language fonts if needed. On Linux, Gen detects Noto Sans CJK in the system font directories or Droid Sans Fallback. If no detected font covers the catalog, Gen logs the issue and uses English.
+
+### Pronunciation preview and text fields
+
+In **Test**, **Preview pronunciation** prepares the text with the selected radio profile without generating audio. If other requests are running, the preview displays its queue status. Use **Cancel** to discard a waiting or in-progress preview.
+
+The text fields accept copy and paste from the system clipboard. Clipboard operations run in the background, with one paste in progress per window. A paste is discarded if you leave the target field while the clipboard is being read. Clipboard failures are shown in the window. On Linux, clipboard support uses `wl-copy` and `wl-paste` on Wayland or `xclip` on X11. Japanese, Chinese, and Korean text in the sample and model path can use compatible system fonts, regardless of the interface language.
+
+### Engine controls
+
+The main window opens at 660 units wide and can be resized down to 480. Buttons wrap when room runs out, and model loading settings stack in narrower windows.
+
+The **Engine** card shows whether the helper is starting, ready, on standby, suspended, disabled, or unavailable. If a launch fails or the helper disconnects or times out, the card displays the reason while Gen retries automatically. **Enable engine** is on by default. Turning it off stops the helper, releases the model, and prevents startup on subsequent simulator launches. **Suspend engine** stops it for the current plugin session. Select **Resume** to make it available again. These controls and **Restart engine** are available once work in progress has finished. A suspended or disabled provider returns `XSG_UNAVAILABLE` for synthesis and still offers Activity and Diagnostics.
+
+**CPU threads** defaults to two, or one on a system with a single available thread. The selector is limited by the host's logical CPU count. The engine applies the setting on its next start and caps it to the parallelism available to its process. Use **Restart engine** to apply it immediately when idle. X-Plane's preferences folder stores activation and the thread count in `X-Speech-Gen-engine.json`.
+
 ### Model loading and unloading
 
-The **Models** card in Settings shows the current model and whether it is unloaded, loading, or ready. **Load model** defaults to **On first use**. **On plugin activation** also prepares the selected voice in the background and loads the selected model and voice after a change in Settings. Preloading produces no audio.
+Select a model in the **Models** card, then click **Use this model** to save it as the default. Until you confirm, local previews and client requests that inherit the default use the previous selection. Compatible speech language and voice settings carry over.
+If saved speech settings are incompatible with an available model, Gen restores a compatible language and voice.
+While a save awaits confirmation, Gen keeps it in `X-Speech-Gen.json.pending` and retries when the helper reconnects or X-Plane starts. Gen removes that file after the helper confirms the write to `X-Speech-Gen.json`.
+
+The card also names the model currently loaded in memory. That model can differ from the saved default when a client requests another model. **Load model** defaults to **On first use**. **On plugin activation** prepares the default model and voice in the background at startup and after you confirm a model change or change the default voice. Preloading produces no audio.
 
 **Unload model** offers three policies.
 
@@ -44,13 +64,19 @@ The **Models** card in Settings shows the current model and whether it is unload
 | **On plugin deactivation** | When the provider is disabled or X-Plane exits. |
 | **After inactivity** | Once the queue is idle for the selected **1–60 minutes**. The default is **5 minutes**. |
 
-The provider keeps the model catalog available after unloading. The next synthesis starts the helper and loads the requested model.
+The provider keeps the model catalog available after unloading. On standby, the next synthesis wakes the helper and loads the requested model. Re-enabling, resuming, or restarting the engine applies the configured load policy.
 
 ### Models folder
 
-**Settings → Models folder** shows the active folder. Enter an absolute path and select **Apply**, or use **Browse…** on Windows. Choose the parent of `models/`. The folder must contain at least one supported Phonon pack. Keep `voices.jsonl` and `voices/` alongside `models/` to use the voice catalog and synthesize languages other than English.
+**Settings → Models folder** shows the active folder. Enter an absolute path and select **Apply**, or use **Browse…** on Windows. While you edit a different path, the active folder is shown below the controls. Choose the parent of `models/`. The folder must contain at least one supported Phonon pack. Keep `voices.jsonl` and `voices/` alongside `models/` to use the voice catalog and synthesize languages other than English.
 
 If the startup catalog cannot be read, Settings shows the error. Use **Rescan** after repairing or adding files, or choose a different folder. **Use default** restores the plugin folder or the path supplied in `XSG_MODEL_ROOT`. A successful change refreshes the catalog and saves the choice in X-Plane's preferences. Wait until client requests finish before changing folders.
+
+### Activity and diagnostics
+
+In **Activity**, open **Client plugins** to see the currently enabled plugins that have had a synthesis request accepted since the provider was enabled. The delivery filter applies to the request history.
+
+The provider’s **Diagnostics** tab shows the plugin, X-Plane, SDK, Phonon and helper versions, ABI, effective CPU threads, engine and model state, PCM format, settings storage status, and up to eight recent incidents. **Copy diagnostics** writes these technical fields and incident codes to the system clipboard. On Linux the clipboard button uses `wl-copy` on Wayland or `xclip` on X11. The separate **X-Speech Gen Diagnostic** plugin still serves as a test client for both audio delivery modes.
 
 ## Integrate a client plugin
 
@@ -59,7 +85,7 @@ The XPLM module exposes a versioned C ABI. A helper process keeps one model load
 - Include [xspeech_gen.h](include/xspeech_gen.h) and look up `wiksa.x-speech-gen` from an XPLM callback. Zero-initialize the request, then set `version = XSG_ABI_VERSION` (1), `struct_size = sizeof(XsgRequest)`, `operation`, and `status = XSG_UNAVAILABLE` before sending `XSG_MESSAGE_REQUEST`. Gen returns `XSG_BAD_ABI` for an unsupported version or an undersized request when the caller supplies the status field. `GET_STATUS` returns the service state and `GET_CAPABILITIES` returns the JSON catalog. Call `GET_CAPABILITIES` without a buffer first to get the required size, including the terminating NUL.
 - `SPEAK` takes UTF-8 text and returns a request ID. The client can select the model, language, and voice ID. The option mask enables temperature, seed, guidance when supported by the model, speaking rate via `duration_delta`, the token limit per segment, and gain in dB. The three bundled models support guidance at 1. Select the multilingual model in the profile or request to synthesize French or Spanish.
 - In **streaming mode**, `AUDIO` events deliver ordered PCM chunks as they become available. In **complete mode**, one `AUDIO` event delivers the entire buffer after successful synthesis. Both modes return mono `float32` PCM at 24 kHz, followed by a `DONE` event. The client controls playback and copies any samples it needs after the callback returns.
-- `CANCEL` applies to requests from the same client. After it returns `XSG_OK`, the provider discards any undelivered audio for that request and still sends a terminal `DONE`. If cancellation times out and the helper must restart, other queued requests receive `XSG_ENGINE_LOST`. If a stream fails after delivering some audio, its terminal event reports the failure. Each request accepts up to 8 KiB of text and produces up to 60 seconds of PCM.
+- `CANCEL` applies to requests from the same client. After it returns `XSG_OK`, the provider discards any undelivered audio for that request and still sends a terminal `DONE`. If the helper fails to acknowledge the cancellation before the timeout, the request ends with `XSG_CANCELLED` and queued requests receive `XSG_ENGINE_LOST` when the helper restarts. If a stream fails after delivering some audio, its terminal event reports the failure. Each request accepts up to 8 KiB of text and produces up to 60 seconds of PCM. If the provider's audio delivery limit is reached, it ends the affected request with `XSG_OUTPUT_LIMIT` and resumes queued requests as the delivery queue drains.
 
 Set `request.radio_profile` to `XSG_SERA` or `XSG_FAA` to override the user's selection for one request. Zero (`XSG_DEFAULT_RADIO_PROFILE`) inherits the saved selection, which defaults to SERA. `GET_CAPABILITIES` lists the supported profiles under `radio_profiles`. Radio profile, voice, and audio delivery can be selected independently.
 
@@ -95,6 +121,8 @@ cargo test --locked
 
 The Phonon test directory contains `models/phonon-31m-en`, `models/phonon-40m-en`, `models/phonon-40m-multilingual`, `voices.jsonl`, and `voices/`. Each model directory contains `config.json`, `tokenizer.json`, `default-voice.safetensors`, and the Q8 or Safetensors weights. Set `XSG_MODEL_ROOT` to use this directory as the default models folder with a development build in X-Plane.
 
+The CI workflow uses the public 31M model for the service integration test and SDK host on each target. The SDK host loads both plugins and exercises the C ABI and both audio delivery modes. The service fault tests use a simulated helper to exercise interrupted saves, malformed replies and audio delivery limits.
+
 The compiled helper accepts `--version`, `prepare LANGUAGE TEXT` using SERA, and `check PHONON_DIR REQUEST.json OUTPUT.wav`. A test request contains `text` and an optional `options` object with fields such as `model`, `language`, `voice`, and `radio_profile` (`"sera"` or `"faa"`).
 
 ### Package a build
@@ -106,7 +134,7 @@ python3 packaging/assets.py build/model-assets
 python3 packaging/release.py build/stage build/model-assets linux-x86-64 dist
 ```
 
-The asset check runs offline. To populate the asset directory, run `packaging/assets.py` with `--fetch`. For the two 40M models, supply `--token-file` with a token whose account already has access. The packaging script supports `linux-x86-64`, `windows-x86-64`, `macos-arm64`, and `macos-x86-64`. It uses the version in `Cargo.toml` in the ZIP filename and writes a SHA-256 checksum next to it.
+The asset check runs offline. To populate the asset directory, run `packaging/assets.py` with `--fetch`. For the two 40M models, supply `--token-file` with a token whose account already has access. The packaging script supports `linux-x86-64`, `windows-x86-64`, `macos-arm64`, and `macos-x86-64`. It checks the executable format and architecture of both modules and the helper against that target. It uses the version in `Cargo.toml` in the ZIP filename and writes a SHA-256 checksum next to it.
 
 ## Licenses
 

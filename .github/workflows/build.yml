@@ -36,10 +36,9 @@ jobs:
       - name: Rust tests
         run: cargo test --locked
       - name: Fetch the public English model for integration tests
-        if: runner.os == 'Linux'
-        run: python3 packaging/assets.py build/test-models --model phonon-31m-en --fetch
+        run: python packaging/assets.py build/test-models --model phonon-31m-en --fetch
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DXSG_TEST_MODELS=${{ runner.os == 'Linux' && format('{0}/build/test-models', github.workspace) || '' }}"
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DXSG_TEST_MODELS=${{ github.workspace }}/build/test-models"
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: CTest
