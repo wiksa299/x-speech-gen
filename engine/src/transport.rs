@@ -164,7 +164,7 @@ pub fn serve() -> Result<()> {
     message(
         &mut output,
         json!({"type":"ready","protocol":PROTOCOL_VERSION,"catalog":engine.capabilities(),
-            "engine_version":env!("CARGO_PKG_VERSION"),"phonon_version":env!("XSG_PHONON_VERSION"),"threads":threads,
+            "engine_version":env!("CARGO_PKG_VERSION"),"phonon_version":env!("XSPEAK_PHONON_VERSION"),"threads":threads,
             "profile":profile,"model_root":engine.root,"model_root_error":folder_error}),
     )?;
     while let Ok(command) = commands.recv() {

@@ -7,9 +7,9 @@
 #include <string>
 #include <utility>
 
-namespace xsg {
-inline constexpr char diagnostic_signature[] = "wiksa.x-speech-gen-diagnostic";
-inline constexpr int locale_changed_message = 0x58534713;
+namespace xspeak {
+inline constexpr char diagnostic_signature[] = "wiksa.x-speech-speak-diagnostic";
+inline constexpr int locale_changed_message = 0x58535013;
 inline constexpr std::array interface_languages{"auto", "en", "fr", "es"};
 
 std::filesystem::path interface_preferences_path();

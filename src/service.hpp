@@ -1,18 +1,18 @@
 #pragma once
 
 #include "process.hpp"
-#include "xspeech_gen.h"
+#include "xspeech_speak.h"
 
 #include <chrono>
 #include <cstddef>
 #include <optional>
 
-namespace xsg {
+namespace xspeak {
 struct Event {
     int client;
     std::uint64_t id;
     std::uint32_t kind;
-    std::uint32_t status = XSG_OK;
+    std::uint32_t status = XSPEAK_OK;
     std::uint64_t offset = 0;
     std::vector<float> samples;
     std::string detail;
@@ -22,7 +22,7 @@ struct Event {
 
 constexpr std::uint32_t prepared_event = 3;
 constexpr std::uint32_t preview_event = 4;
-constexpr std::size_t max_samples = XSG_SAMPLE_RATE * 60;
+constexpr std::size_t max_samples = XSPEAK_SAMPLE_RATE * 60;
 
 enum class ModelsAction { Apply, Default, Rescan, Browse };
 
@@ -61,6 +61,11 @@ struct Incident {
     std::uint32_t status;
 };
 
+struct SynthesisTimeouts {
+    int first_audio_seconds = 6;
+    int audio_gap_seconds = 3;
+};
+
 class Service {
 public:
     static constexpr auto default_idle_timeout = std::chrono::minutes(5);
@@ -71,7 +76,7 @@ public:
     Service(const Service&) = delete;
     Service& operator=(const Service&) = delete;
 
-    std::uint32_t request(int client, XsgRequest& request, const Json& defaults);
+    std::uint32_t request(int client, XSpeakRequest& request, const Json& defaults);
     std::uint32_t submit(int client, std::string text, Json options, std::uint32_t delivery,
                          std::uint64_t& id, bool preview = false);
     std::uint32_t cancel(int client, std::uint64_t id);
@@ -85,6 +90,7 @@ public:
     bool restart_engine();
     bool set_engine_mode(EngineMode mode);
     void set_engine_threads(unsigned threads);
+    void set_synthesis_timeouts(SynthesisTimeouts timeouts);
     std::vector<Incident> recent_incidents() const;
     void set_idle_timeout(std::optional<std::chrono::milliseconds> timeout);
     void schedule_preload(Json options);

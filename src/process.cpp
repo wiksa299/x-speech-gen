@@ -29,7 +29,7 @@ extern char** environ;
 #endif
 #endif
 
-namespace xsg {
+namespace xspeak {
 using namespace std::chrono_literals;
 constexpr std::size_t max_frame = 128 * 1024;
 
@@ -373,4 +373,4 @@ void Process::stop() {
     state.inbound.clear();
 }
 
-} // namespace xsg
+} // namespace xspeak

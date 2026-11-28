@@ -51,6 +51,7 @@ int provider_minimum_width = 0;
 std::set<std::uint32_t> provider_colors;
 struct Plugin {
     void* module = nullptr;
+    std::string name;
     std::string signature;
     std::string menu_entry;
     fs::path path;
@@ -66,7 +67,7 @@ struct Plugin {
     void (*receive)(int, int, void*) = nullptr;
 };
 std::array<Plugin, 5> plugins;
-struct Result { int owner = 0; std::uint64_t samples = 0; unsigned chunks = 0, status = XSG_UNAVAILABLE; bool done = false; std::string detail; };
+struct Result { int owner = 0; std::uint64_t samples = 0; unsigned chunks = 0, status = XSPEAK_UNAVAILABLE; bool done = false; std::string detail; };
 std::map<std::uint64_t, Result> results;
 std::uint64_t cancel_at_first_audio = 0;
 
@@ -99,6 +100,7 @@ void load(int id, const char* binary, fs::path apparent) {
 #endif
     char name[256]{}, signature[256]{}, description[256]{};
     require(symbol<int(*)(char*, char*, char*)>(plugin.module, "XPluginStart")(name, signature, description) == 1, "start");
+    plugin.name = name;
     plugin.signature = signature;
     plugin.enable = symbol<int(*)()>(plugin.module, "XPluginEnable");
     plugin.disable = symbol<void(*)()>(plugin.module, "XPluginDisable");
@@ -121,9 +123,9 @@ template<class Predicate> void wait_for(Predicate ready, const char* error) {
     }
     require(false, error);
 }
-XsgRequest request(int sender, XsgRequest input) {
+XSpeakRequest request(int sender, XSpeakRequest input) {
     current = sender;
-    XPLMSendMessageToPlugin(1, XSG_MESSAGE_REQUEST, &input);
+    XPLMSendMessageToPlugin(1, XSPEAK_MESSAGE_REQUEST, &input);
     return input;
 }
 void show(int id) {
@@ -140,7 +142,7 @@ pid_t find_worker_pid() {
         while (children >> candidate) {
             std::error_code error;
             const auto executable = fs::read_symlink(fs::path("/proc") / std::to_string(candidate) / "exe", error);
-            if (!error && executable.filename() == "xsg-engine") return candidate;
+            if (!error && executable.filename() == "xspeak-engine") return candidate;
         }
     }
     return -1;
@@ -171,22 +173,22 @@ void XPLMSendMessageToPlugin(XPLMPluginID id, int message, void* parameter) {
     current = id;
     if (plugins[id].receive) plugins[id].receive(sender, message, parameter);
     else {
-        require(sender == 1 && message == XSG_MESSAGE_EVENT, "Unexpected event");
-        const auto& event = *static_cast<const XsgEvent*>(parameter);
+        require(sender == 1 && message == XSPEAK_MESSAGE_EVENT, "Unexpected event");
+        const auto& event = *static_cast<const XSpeakEvent*>(parameter);
         auto& result = results.at(event.request_id);
         require(result.owner == id && !result.done, "Unowned or duplicate event");
-        if (event.kind == XSG_AUDIO) {
+        if (event.kind == XSPEAK_AUDIO) {
             require(event.offset == result.samples && event.sample_count > 0 && event.samples, "Invalid audio");
             if (event.request_id == cancel_at_first_audio) {
                 require(result.chunks == 0, "Audio delivered after CANCEL was accepted");
-                auto cancel = make_request(XSG_CANCEL);
+                auto cancel = make_request(XSPEAK_CANCEL);
                 cancel.request_id = event.request_id;
-                require(request(id, cancel).status == XSG_OK, "Reentrant cancel rejected");
+                require(request(id, cancel).status == XSPEAK_OK, "Reentrant cancel rejected");
             }
             ++result.chunks;
             result.samples += event.sample_count;
         } else {
-            require(event.kind == XSG_DONE, "Unknown event kind");
+            require(event.kind == XSPEAK_DONE, "Unknown event kind");
             result.done = true;
             result.status = event.status;
             if (event.detail) result.detail = event.detail;
@@ -280,18 +282,18 @@ void check_locales(const fs::path& catalogs) {
         require(plugins[2].menu_entry == diagnostic, "Incorrect diagnostic menu translation");
     };
     reload(xplm_Language_French, "Paramètres", "Client de test");
-    wait_for([] { return request(3, make_request(XSG_GET_STATUS)).ready != 0; }, "French engine unavailable");
+    wait_for([] { return request(3, make_request(XSPEAK_GET_STATUS)).ready != 0; }, "French engine unavailable");
     const std::string invalid = "{unknown:1}";
-    auto speak = make_request(XSG_SPEAK);
+    auto speak = make_request(XSPEAK_SPEAK);
     speak.text = view(invalid);
     speak = request(3, speak);
-    require(speak.status == XSG_OK, "Localized error test rejected");
+    require(speak.status == XSPEAK_OK, "Localized error test rejected");
     results[speak.request_id].owner = 3;
     wait_for([&] { return results[speak.request_id].done; }, "Missing localized error");
     require(results[speak.request_id].detail == "Balise aéronautique inconnue : unknown", "Wrong engine error language");
     results.erase(speak.request_id);
     reload(xplm_Language_Spanish, "Ajustes", "Cliente de prueba");
-    const auto preference = root / "X-Speech-Gen-ui.json";
+    const auto preference = root / "X-Speech-Speak-ui.json";
     std::ofstream(preference) << R"({"interface_language":"fr"})";
     reload(xplm_Language_Spanish, "Paramètres", "Client de test");
     std::ofstream(preference) << R"({"interface_language":"en"})";
@@ -317,8 +319,8 @@ void check_locales(const fs::path& catalogs) {
 void check_clipboard() {
     const auto paste = root / "bin/wl-paste";
     std::ofstream(paste) << "#!/bin/sh\n"
-        "touch \"$XSG_TEST_CLIPBOARD_STARTED\"\n"
-        "while [ ! -f \"$XSG_TEST_CLIPBOARD_RELEASE\" ]; do sleep 0.01; done\n"
+        "touch \"$XSPEAK_TEST_CLIPBOARD_STARTED\"\n"
+        "while [ ! -f \"$XSPEAK_TEST_CLIPBOARD_RELEASE\" ]; do sleep 0.01; done\n"
         "printf '%s' 'Confirmation différée'\n";
     fs::permissions(paste, fs::perms::owner_exec, fs::perm_options::add);
     const auto started = root / "clipboard-started";
@@ -328,14 +330,14 @@ void check_clipboard() {
     setenv("PATH", test_path.c_str(), 1);
     setenv("WAYLAND_DISPLAY", "test", 1);
     unsetenv("DISPLAY");
-    setenv("XSG_TEST_CLIPBOARD_STARTED", started.c_str(), 1);
-    setenv("XSG_TEST_CLIPBOARD_RELEASE", release.c_str(), 1);
+    setenv("XSPEAK_TEST_CLIPBOARD_STARTED", started.c_str(), 1);
+    setenv("XSPEAK_TEST_CLIPBOARD_RELEASE", release.c_str(), 1);
 
     current = 0;
-    xsg::Locale locale;
+    xspeak::Locale locale;
     std::string sample = "Sample";
     bool focus = true;
-    xsg::Window editor([&] {
+    xspeak::Window editor([&] {
         if (std::exchange(focus, false)) ImGui::SetKeyboardFocusHere();
         editor.edit_text("##sample", sample);
     });
@@ -372,30 +374,34 @@ void check_clipboard() {
 #endif
 
 #if defined(_WIN32) || defined(__APPLE__)
-PLUGIN_API int xsg_native_host(int argc, char** argv) {
+PLUGIN_API int xspeak_native_host(int argc, char** argv) {
 #else
 int main(int argc, char** argv) {
 #endif
     require(argc == 5 || argc == 6, "Expected provider, diagnostic, engine and asset root");
-    root = fs::temp_directory_path() / ("xsg-native-" + std::to_string(Clock::now().time_since_epoch().count()));
+    root = fs::temp_directory_path() / ("xspeak-native-" + std::to_string(Clock::now().time_since_epoch().count()));
     require(fs::create_directory(root), "Cannot create test directory");
     if (argc == 6) fs::copy(fs::u8path(argv[5]), root / "locales", fs::copy_options::recursive);
     fs::create_directories(root / "bin");
     const auto engine = fs::absolute(fs::u8path(argv[3]));
 #ifdef __linux__
-    fs::create_symlink(engine, root / "bin/xsg-engine");
-    setenv("XSG_MODEL_ROOT", argv[4], 1);
+    fs::create_symlink(engine, root / "bin/xspeak-engine");
+    setenv("XSPEAK_MODEL_ROOT", argv[4], 1);
+#elif defined(_WIN32)
+    fs::copy_file(engine, root / "bin/xspeak-engine.exe");
 #else
-    fs::copy_file(engine, root / "bin" / engine.filename());
+    fs::copy_file(engine, root / "bin/xspeak-engine");
+#endif
+#ifndef __linux__
     fs::create_directory(root / "models");
     fs::copy(fs::u8path(argv[4]) / "models/phonon-31m-en", root / "models/phonon-31m-en", fs::copy_options::recursive);
 #endif
-    std::ofstream(root / "X-Speech-Gen.json") << R"({
+    std::ofstream(root / "X-Speech-Speak.json") << R"({
         "model": "phonon-31m-en", "language": "fr", "voice": null,
         "radio_profile": "faa", "model_load": "first_use",
         "model_unload": "inactivity", "model_idle_minutes": 12
     })";
-    const auto engine_preferences = root / "X-Speech-Gen-engine.json";
+    const auto engine_preferences = root / "X-Speech-Speak-engine.json";
     std::ofstream(engine_preferences) << R"({"enabled":false,"cpu_threads":1})";
     load(1, argv[1], root / "64" / fs::u8path(argv[1]).filename());
     require(plugins[1].window.right - plugins[1].window.left == 660 && provider_minimum_width == 480,
@@ -403,7 +409,7 @@ int main(int argc, char** argv) {
     plugins[3].enabled = true;
     for (int attempt = 0; attempt < 30; ++attempt) {
         pump();
-        require(request(3, make_request(XSG_GET_STATUS)).ready == 0, "Persistently disabled provider became ready");
+        require(request(3, make_request(XSPEAK_GET_STATUS)).ready == 0, "Persistently disabled provider became ready");
 #ifdef __linux__
         require(find_worker_pid() < 0, "Persistently disabled provider spawned a helper");
 #endif
@@ -414,42 +420,47 @@ int main(int argc, char** argv) {
     fs::remove(engine_preferences);
     require(plugins[1].enable() == 1, "Could not enable the provider after restoring its startup setting");
     load(2, argv[2], root / "diagnostic/64" / fs::u8path(argv[2]).filename());
+    require(plugins[1].name == "X-Speech Speak" && plugins[2].name == "X-Speech Speak Diagnostic",
+        "Plugin names must match the names in the package");
+    current = 3;
+    require(XPLMFindPluginBySignature("wiksa.x-speech-speak") == 1, "Provider signature must identify X-Speech Speak");
+    require(XPLMFindPluginBySignature("wiksa.x-speech-speak-diagnostic") == 2, "Diagnostic signature must identify X-Speech Speak");
     require(plugins[1].menu_entry == "Settings", "Provider menu entry must be Settings");
     plugins[3].enabled = plugins[4].enabled = true;
     if (argc == 6) check_locales(argv[5]);
     // Exercise the message boundary with raw request headers and no valid current payload.
     current = 3;
-    auto unrelated = make_request(XSG_GET_STATUS);
-    XPLMSendMessageToPlugin(1, 0x58534701, &unrelated);
-    require(unrelated.status == XSG_UNAVAILABLE, "Unrecognized message modified a request");
+    auto unrelated = make_request(XSPEAK_GET_STATUS);
+    XPLMSendMessageToPlugin(1, 0x58535001, &unrelated);
+    require(unrelated.status == XSPEAK_UNAVAILABLE, "Unrecognized message modified a request");
     std::array<std::uint32_t, 48> unsupported{};
-    unsupported[0] = XSG_ABI_VERSION + 1;
+    unsupported[0] = XSPEAK_ABI_VERSION + 1;
     unsupported[1] = sizeof(unsupported);
-    unsupported[2] = XSG_SPEAK;
-    unsupported[3] = XSG_UNAVAILABLE;
+    unsupported[2] = XSPEAK_SPEAK;
+    unsupported[3] = XSPEAK_UNAVAILABLE;
     const auto unsupported_payload = unsupported;
-    XPLMSendMessageToPlugin(1, XSG_MESSAGE_REQUEST, unsupported.data());
-    require(unsupported[3] == XSG_BAD_ABI, "Unsupported ABI was not rejected");
-    unsupported[3] = XSG_UNAVAILABLE;
+    XPLMSendMessageToPlugin(1, XSPEAK_MESSAGE_REQUEST, unsupported.data());
+    require(unsupported[3] == XSPEAK_BAD_ABI, "Unsupported ABI was not rejected");
+    unsupported[3] = XSPEAK_UNAVAILABLE;
     require(unsupported == unsupported_payload, "ABI rejection modified the unsupported payload");
     std::array<std::uint32_t, 4> short_request = {
-        XSG_ABI_VERSION, sizeof(short_request), XSG_SPEAK, XSG_UNAVAILABLE};
-    XPLMSendMessageToPlugin(1, XSG_MESSAGE_REQUEST, short_request.data());
-    require(short_request[3] == XSG_BAD_ABI, "Short request was not rejected");
+        XSPEAK_ABI_VERSION, sizeof(short_request), XSPEAK_SPEAK, XSPEAK_UNAVAILABLE};
+    XPLMSendMessageToPlugin(1, XSPEAK_MESSAGE_REQUEST, short_request.data());
+    require(short_request[3] == XSPEAK_BAD_ABI, "Short request was not rejected");
     short_request[1] = 3 * sizeof(std::uint32_t);
-    short_request[3] = XSG_UNAVAILABLE;
-    XPLMSendMessageToPlugin(1, XSG_MESSAGE_REQUEST, short_request.data());
-    require(short_request[3] == XSG_UNAVAILABLE, "Rejection wrote beyond the declared request size");
+    short_request[3] = XSPEAK_UNAVAILABLE;
+    XPLMSendMessageToPlugin(1, XSPEAK_MESSAGE_REQUEST, short_request.data());
+    require(short_request[3] == XSPEAK_UNAVAILABLE, "Rejection wrote beyond the declared request size");
 
-    auto ready = [] { return request(3, make_request(XSG_GET_STATUS)).ready != 0; };
+    auto ready = [] { return request(3, make_request(XSPEAK_GET_STATUS)).ready != 0; };
     wait_for(ready, "Provider did not start");
-    auto sequence = make_request(XSG_GET_CAPABILITIES);
+    auto sequence = make_request(XSPEAK_GET_CAPABILITIES);
     sequence = request(3, sequence);
-    require(sequence.status == XSG_OUTPUT_LIMIT && sequence.result_bytes > 100, "Capability size probe");
+    require(sequence.status == XSPEAK_OUTPUT_LIMIT && sequence.result_bytes > 100, "Capability size probe");
     std::string catalog(sequence.result_bytes, '\0');
     sequence.result = catalog.data();
     sequence.result_capacity = sequence.result_bytes;
-    require(request(3, sequence).status == XSG_OK && catalog.find("phonon-40m-en") != std::string::npos, "Capability content");
+    require(request(3, sequence).status == XSPEAK_OK && catalog.find("phonon-40m-en") != std::string::npos, "Capability content");
     show(1);
     show(1);
     show(2);
@@ -459,40 +470,40 @@ int main(int argc, char** argv) {
     require(provider_colors.count(IM_COL32(53, 58, 68, 255)), "Dropdown field theme missing");
 
     const std::string text = "Heading {heading:270}, runway {runway:09L}, speed {speed:300}.";
-    auto speak = make_request(XSG_SPEAK);
+    auto speak = make_request(XSPEAK_SPEAK);
     speak.text = view(text);
-    speak.options = XSG_SEED;
+    speak.options = XSPEAK_SEED;
     speak.seed = 42;
-    speak.delivery = XSG_STREAM;
+    speak.delivery = XSPEAK_STREAM;
     const auto first = request(3, speak);
-    speak.delivery = XSG_COMPLETE;
-    speak.radio_profile = XSG_FAA;
+    speak.delivery = XSPEAK_COMPLETE;
+    speak.radio_profile = XSPEAK_FAA;
     const auto other = request(4, speak);
-    speak.radio_profile = XSG_SERA;
+    speak.radio_profile = XSPEAK_SERA;
     const auto sera = request(3, speak);
-    require(first.status == XSG_OK && other.status == XSG_OK && sera.status == XSG_OK, "Native requests rejected");
+    require(first.status == XSPEAK_OK && other.status == XSPEAK_OK && sera.status == XSPEAK_OK, "Native requests rejected");
     results[first.request_id].owner = 3;
     results[other.request_id].owner = 4;
     results[sera.request_id].owner = 3;
     wait_for([&] { return results[first.request_id].done && results[other.request_id].done &&
         results[sera.request_id].done; }, "Requests did not terminate");
-    require(results[first.request_id].status == XSG_OK && results[other.request_id].status == XSG_OK &&
+    require(results[first.request_id].status == XSPEAK_OK && results[other.request_id].status == XSPEAK_OK &&
         results[first.request_id].chunks > 1 && results[other.request_id].chunks == 1, "Audio delivery");
     require(results[first.request_id].samples == results[other.request_id].samples &&
-        results[sera.request_id].status == XSG_OK &&
+        results[sera.request_id].status == XSPEAK_OK &&
         results[sera.request_id].samples != results[first.request_id].samples, "Saved FAA default or SERA override ignored");
 
     std::string longer;
     for (int i = 0; i < 16; ++i) longer += "Hold short of runway {runway:09L}. ";
-    speak.delivery = XSG_STREAM;
+    speak.delivery = XSPEAK_STREAM;
     speak.text = view(longer);
     const auto cancel_test = request(3, speak);
-    require(cancel_test.status == XSG_OK, "Cancellation test rejected");
+    require(cancel_test.status == XSPEAK_OK, "Cancellation test rejected");
     results[cancel_test.request_id].owner = 3;
     cancel_at_first_audio = cancel_test.request_id;
     std::this_thread::sleep_for(400ms);
     wait_for([&] { return results[cancel_test.request_id].done; }, "Cancellation did not finish");
-    require(results[cancel_test.request_id].status == XSG_CANCELLED, "Wrong cancelled status");
+    require(results[cancel_test.request_id].status == XSPEAK_CANCELLED, "Wrong cancelled status");
 
 #ifdef __linux__
     auto worker_pid = [] {
@@ -501,29 +512,29 @@ int main(int argc, char** argv) {
         return child;
     };
     const auto interrupted = request(3, speak);
-    require(interrupted.status == XSG_OK, "Recovery request rejected");
+    require(interrupted.status == XSPEAK_OK, "Recovery request rejected");
     results[interrupted.request_id].owner = 3;
     wait_for([&] { return results[interrupted.request_id].chunks > 0; }, "No audio before interruption");
     require(!results[interrupted.request_id].done, "Request completed before the interruption");
     require(kill(worker_pid(), SIGKILL) == 0, "Could not simulate worker loss");
     wait_for([&] { return results[interrupted.request_id].done && ready(); }, "Worker did not recover");
-    require(results[interrupted.request_id].status == XSG_ENGINE_LOST, "Wrong worker loss status");
+    require(results[interrupted.request_id].status == XSPEAK_ENGINE_LOST, "Wrong worker loss status");
 
     const auto stalled = request(3, speak);
-    require(stalled.status == XSG_OK, "Stalled request rejected");
+    require(stalled.status == XSPEAK_OK, "Stalled request rejected");
     results[stalled.request_id].owner = 3;
     wait_for([&] { return results[stalled.request_id].chunks > 0; }, "No audio before cancellation");
     require(kill(worker_pid(), SIGSTOP) == 0, "Could not suspend test worker");
     const auto waiting = request(4, speak);
-    require(waiting.status == XSG_OK, "Queued request rejected");
+    require(waiting.status == XSPEAK_OK, "Queued request rejected");
     results[waiting.request_id].owner = 4;
-    auto cancel = make_request(XSG_CANCEL);
+    auto cancel = make_request(XSPEAK_CANCEL);
     cancel.request_id = stalled.request_id;
-    require(request(3, cancel).status == XSG_OK, "Cancel rejected");
+    require(request(3, cancel).status == XSPEAK_OK, "Cancel rejected");
     wait_for([&] { return results[waiting.request_id].done && results[stalled.request_id].done && ready(); },
              "No recovery after cancellation timeout");
-    require(results[stalled.request_id].status == XSG_CANCELLED &&
-            results[waiting.request_id].status == XSG_ENGINE_LOST, "Incorrect per-client timeout status");
+    require(results[stalled.request_id].status == XSPEAK_CANCELLED &&
+            results[waiting.request_id].status == XSPEAK_ENGINE_LOST, "Incorrect per-client timeout status");
 #endif
 
     for (int id : {2, 1}) {

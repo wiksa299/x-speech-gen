@@ -1,5 +1,5 @@
-extern "C" int xsg_native_host(int argc, char** argv);
+extern "C" int xspeak_native_host(int argc, char** argv);
 
 int main(int argc, char** argv) {
-    return xsg_native_host(argc, argv);
+    return xspeak_native_host(argc, argv);
 }

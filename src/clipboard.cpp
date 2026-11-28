@@ -28,7 +28,7 @@ extern char** environ;
 #endif
 #endif
 
-namespace xsg {
+namespace xspeak {
 namespace {
 constexpr std::size_t max_paste_bytes = 128 * 1024;
 }

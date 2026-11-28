@@ -14,7 +14,7 @@
 #include <thread>
 #include <utility>
 
-namespace xsg {
+namespace xspeak {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
@@ -87,12 +87,12 @@ struct Job {
     Event terminal(std::uint32_t status, std::string detail = {}, Json stats = {}) const {
         const auto queue_ms = std::chrono::duration<double, std::milli>(
             started.value_or(Clock::now()) - accepted).count();
-        return {client, id, preview ? preview_event : XSG_DONE, status, 0, {},
+        return {client, id, preview ? preview_event : XSPEAK_DONE, status, 0, {},
                 std::move(detail), std::move(stats), queue_ms};
     }
 };
 
-std::string bytes(XsgString string, unsigned limit) {
+std::string bytes(XSpeakString string, unsigned limit) {
     if (string.bytes > limit || (string.bytes && !string.data)) throw std::invalid_argument("Invalid string");
     if (!string.bytes) return {};
     std::string value(string.data, string.bytes);
@@ -100,14 +100,14 @@ std::string bytes(XsgString string, unsigned limit) {
     return value;
 }
 
-Json request_options(const XsgRequest& request, Json result) {
-    if (request.delivery > XSG_STREAM ||
-        request.options & ~63u || request.rule_count > XSG_MAX_RULES ||
-        request.annotation_count > XSG_MAX_RULES ||
+Json request_options(const XSpeakRequest& request, Json result) {
+    if (request.delivery > XSPEAK_STREAM ||
+        request.options & ~63u || request.rule_count > XSPEAK_MAX_RULES ||
+        request.annotation_count > XSPEAK_MAX_RULES ||
         (request.rule_count && !request.rules) || (request.annotation_count && !request.annotations)) {
         throw std::invalid_argument("Invalid options");
     }
-    auto add_string = [&](const char* key, XsgString field, unsigned limit) {
+    auto add_string = [&](const char* key, XSpeakString field, unsigned limit) {
         auto value = bytes(field, limit);
         if (!value.empty()) result[key] = std::move(value);
     };
@@ -118,22 +118,22 @@ Json request_options(const XsgRequest& request, Json result) {
     add_string("language", request.language, 8);
     add_string("voice", request.voice, 48);
     switch (request.radio_profile) {
-    case XSG_DEFAULT_RADIO_PROFILE: break;
-    case XSG_SERA: result["radio_profile"] = "sera"; break;
-    case XSG_FAA: result["radio_profile"] = "faa"; break;
+    case XSPEAK_DEFAULT_RADIO_PROFILE: break;
+    case XSPEAK_SERA: result["radio_profile"] = "sera"; break;
+    case XSPEAK_FAA: result["radio_profile"] = "faa"; break;
     default: throw std::invalid_argument("Invalid radio profile");
     }
-    if (request.options & XSG_SEED) result["seed"] = request.seed;
+    if (request.options & XSPEAK_SEED) result["seed"] = request.seed;
     auto add_number = [&](unsigned mask, const char* name, float value, float low, float high) {
         if (!(request.options & mask)) return;
         if (!std::isfinite(value) || value < low || value > high) throw std::invalid_argument("Invalid number");
         result[name] = value;
     };
-    add_number(XSG_TEMPERATURE, "temperature", request.temperature, 0.f, 2.f);
-    add_number(XSG_GUIDANCE, "guidance", request.guidance, 1.f, 5.f);
-    add_number(XSG_DURATION_DELTA, "duration_delta", request.duration_delta, -.5f, .5f);
-    add_number(XSG_GAIN_DB, "gain_db", request.gain_db, -24.f, 12.f);
-    if (request.options & XSG_MAX_TOKENS) {
+    add_number(XSPEAK_TEMPERATURE, "temperature", request.temperature, 0.f, 2.f);
+    add_number(XSPEAK_GUIDANCE, "guidance", request.guidance, 1.f, 5.f);
+    add_number(XSPEAK_DURATION_DELTA, "duration_delta", request.duration_delta, -.5f, .5f);
+    add_number(XSPEAK_GAIN_DB, "gain_db", request.gain_db, -24.f, 12.f);
+    if (request.options & XSPEAK_MAX_TOKENS) {
         if (request.max_tokens_per_chunk < 1 || request.max_tokens_per_chunk > 200) throw std::invalid_argument("Invalid token limit");
         result["max_tokens_per_chunk"] = request.max_tokens_per_chunk;
     }
@@ -211,6 +211,7 @@ struct Service::Impl {
     bool sleeping = false;
     EngineFailure engine_failure = EngineFailure::None;
     unsigned requested_threads;
+    SynthesisTimeouts synthesis_timeouts;
     unsigned effective_threads = 0;
     std::string engine_version;
     std::string phonon_version;
@@ -233,7 +234,7 @@ struct Service::Impl {
 
     bool emit(Event event) {
         std::lock_guard lock(mutex);
-        if (event.kind == XSG_AUDIO && events.size() >= max_events) return false;
+        if (event.kind == XSPEAK_AUDIO && events.size() >= max_events) return false;
         events.push_back(std::move(event));
         return true;
     }
@@ -246,7 +247,7 @@ struct Service::Impl {
         sleeping = false;
         effective_threads = 0;
         if (engine_failure != failure)
-            record_incident(IncidentSource::Engine, failure == EngineFailure::Timeout ? XSG_TIMEOUT : status);
+            record_incident(IncidentSource::Engine, failure == EngineFailure::Timeout ? XSPEAK_TIMEOUT : status);
         engine_failure = failure;
         loaded_model.clear();
         model_loading = false;
@@ -258,16 +259,16 @@ struct Service::Impl {
         profile_in_flight = nullptr;
         if (current) {
             const bool cancelled = failure == EngineFailure::Timeout && cancellation == current->id;
-            events.push_back(current->terminal(cancelled ? XSG_CANCELLED : status));
+            events.push_back(current->terminal(cancelled ? XSPEAK_CANCELLED : status));
         }
-        for (const auto& job : jobs) events.push_back(job.terminal(XSG_ENGINE_LOST));
+        for (const auto& job : jobs) events.push_back(job.terminal(XSPEAK_ENGINE_LOST));
         jobs.clear();
         active.reset();
         cancellation = 0;
         if (models.pending) {
             pending_models = nullptr;
             models.pending = false;
-            models.error = status == XSG_TIMEOUT ? ui_strings.value("error.folder_timeout", "Models folder operation timed out") : ui_strings.value("status.engine_lost", "Engine disconnected");
+            models.error = status == XSPEAK_TIMEOUT ? ui_strings.value("error.folder_timeout", "Models folder operation timed out") : ui_strings.value("status.engine_lost", "Engine disconnected");
         }
     }
 };
@@ -278,6 +279,7 @@ void Service::Impl::run() {
     std::vector<float> complete;
     auto deadline = Clock::now();
     auto idle_since = deadline;
+    SynthesisTimeouts active_timeouts;
     bool awaiting_first_synthesis = false;
     const auto can_dispatch = [&] {
         return !current && !preload_in_flight && !profile_in_flight.is_object() &&
@@ -351,7 +353,7 @@ void Service::Impl::run() {
             }
         }
         if (phase != Phase::Launch && engine.failed()) {
-            reset(XSG_ENGINE_LOST, current, EngineFailure::Connection);
+            reset(XSPEAK_ENGINE_LOST, current, EngineFailure::Connection);
             current.reset();
             complete.clear();
             sent_cancel = 0;
@@ -370,7 +372,7 @@ void Service::Impl::run() {
             if (!preferences.empty()) init["preferences"] = preferences.u8string();
             else if (!models.path.empty() && models.path != root.u8string()) init["active_root"] = models.path;
             if (!engine.start() || !engine.send(init)) {
-                reset(XSG_ENGINE_LOST, current, EngineFailure::Launch);
+                reset(XSPEAK_ENGINE_LOST, current, EngineFailure::Launch);
                 wait_for_retry();
                 continue;
             }
@@ -416,7 +418,8 @@ void Service::Impl::run() {
                     sent_cancel = 0;
                     output_limited = false;
                     current->started = Clock::now();
-                    deadline = Clock::now() + 30s;
+                    active_timeouts = synthesis_timeouts;
+                    deadline = *current->started + (current->preview ? 30s : std::chrono::seconds(active_timeouts.first_audio_seconds));
                     if (!current->preview) {
                         preload_error.clear();
                         model_loading = loaded_model != current->message["options"].value("model", "phonon-40m-en");
@@ -453,13 +456,13 @@ void Service::Impl::run() {
                 }
                 offset += frame.samples.size();
                 if (sent_cancel) continue;
-                deadline = Clock::now() + 15s;
+                deadline = Clock::now() + std::chrono::seconds(active_timeouts.audio_gap_seconds);
                 if (offset > max_samples) {
                     output_limited = true;
                     cancel_current();
-                } else if (current->delivery == XSG_COMPLETE) {
+                } else if (current->delivery == XSPEAK_COMPLETE) {
                     complete.insert(complete.end(), frame.samples.begin(), frame.samples.end());
-                } else if (!emit({current->client, current->id, XSG_AUDIO, XSG_OK, frame.offset, std::move(frame.samples)})) {
+                } else if (!emit({current->client, current->id, XSPEAK_AUDIO, XSPEAK_OK, frame.offset, std::move(frame.samples)})) {
                     output_limited = true;
                     cancel_current();
                 }
@@ -513,7 +516,7 @@ void Service::Impl::run() {
                     model_loading = false;
                     loaded_model = model.is_string() ? model.get<std::string>() : std::string{};
                     preload_error = detail.is_string() ? detail.get<std::string>() : std::string{};
-                    if (!preload_error.empty()) record_incident(IncidentSource::Model, XSG_ENGINE_ERROR);
+                    if (!preload_error.empty()) record_incident(IncidentSource::Model, XSPEAK_ENGINE_ERROR);
                     awaiting_first_synthesis = !loaded_model.empty() && preload_error.empty();
                     idle_since = Clock::now();
                     continue;
@@ -569,22 +572,22 @@ void Service::Impl::run() {
                 if (!current || message.value("id", std::uint64_t(0)) != current->id) { malformed = true; break; }
                 if (type == "prepared") {
                     if (current->client < 0 && !sent_cancel)
-                        emit({current->client, current->id, prepared_event, XSG_OK, 0, {}, message.value("text", "")});
+                        emit({current->client, current->id, prepared_event, XSPEAK_OK, 0, {}, message.value("text", "")});
                     continue;
                 }
                 if (type != (current->preview ? "preview" : "done")) { malformed = true; break; }
                 {
                     std::lock_guard lock(mutex);
                     const auto status_text = message.value("status", "");
-                    const auto status = cancellation == current->id ? XSG_CANCELLED :
-                        output_limited ? XSG_OUTPUT_LIMIT : status_text == "cancelled" ? XSG_CANCELLED :
-                        type == "preview" ? (message.contains("text") ? XSG_OK : XSG_ENGINE_ERROR) :
-                        status_text == "ok" && offset ? XSG_OK : XSG_ENGINE_ERROR;
-                    auto detail = message.value(type == "preview" && status == XSG_OK ? "text" : "detail", "");
-                    if (status == XSG_OUTPUT_LIMIT)
+                    const auto status = cancellation == current->id ? XSPEAK_CANCELLED :
+                        output_limited ? XSPEAK_OUTPUT_LIMIT : status_text == "cancelled" ? XSPEAK_CANCELLED :
+                        type == "preview" ? (message.contains("text") ? XSPEAK_OK : XSPEAK_ENGINE_ERROR) :
+                        status_text == "ok" && offset ? XSPEAK_OK : XSPEAK_ENGINE_ERROR;
+                    auto detail = message.value(type == "preview" && status == XSPEAK_OK ? "text" : "detail", "");
+                    if (status == XSPEAK_OUTPUT_LIMIT)
                         detail = ui_strings.value("error.audio_output_limit", "Audio delivery limit exceeded");
                     auto stats = message.value("stats", Json());
-                    if (status == XSG_ENGINE_ERROR)
+                    if (status == XSPEAK_ENGINE_ERROR)
                         record_incident(current->preview ? IncidentSource::Pronunciation : IncidentSource::Synthesis, status);
                     if (type == "done") {
                         const auto& model = message.at("loaded_model");
@@ -594,8 +597,8 @@ void Service::Impl::run() {
                         loaded_model = std::move(actual_model);
                         model_loading = false;
                     }
-                    if (type == "done" && status == XSG_OK && current->delivery == XSG_COMPLETE)
-                        events.push_back({current->client, current->id, XSG_AUDIO, XSG_OK, 0, std::move(complete)});
+                    if (type == "done" && status == XSPEAK_OK && current->delivery == XSPEAK_COMPLETE)
+                        events.push_back({current->client, current->id, XSPEAK_AUDIO, XSPEAK_OK, 0, std::move(complete)});
                     events.push_back(current->terminal(status, std::move(detail), std::move(stats)));
                     active.reset();
                     cancellation = 0;
@@ -614,8 +617,8 @@ void Service::Impl::run() {
             pending = phase == Phase::Starting || !can_dispatch();
         }
         if (malformed || (pending && Clock::now() >= deadline)) {
-            reset(malformed ? XSG_ENGINE_LOST : current && output_limited ? XSG_OUTPUT_LIMIT :
-                  sent_cancel ? XSG_CANCELLED : XSG_TIMEOUT, current,
+            reset(malformed ? XSPEAK_ENGINE_LOST : current && output_limited ? XSPEAK_OUTPUT_LIMIT :
+                  sent_cancel ? XSPEAK_CANCELLED : XSPEAK_TIMEOUT, current,
                   malformed ? EngineFailure::Connection : EngineFailure::Timeout);
             current.reset();
             complete.clear();
@@ -642,11 +645,11 @@ Service::Service(fs::path engine, fs::path root, fs::path preferences, std::chro
             state->sleeping = false;
             state->engine_failure = EngineFailure::Internal;
             state->effective_threads = 0;
-            state->record_incident(IncidentSource::Engine, XSG_ENGINE_LOST);
+            state->record_incident(IncidentSource::Engine, XSPEAK_ENGINE_LOST);
             if (state->active)
-                state->events.push_back({state->active->first, state->active->second, XSG_DONE, XSG_ENGINE_LOST});
+                state->events.push_back({state->active->first, state->active->second, XSPEAK_DONE, XSPEAK_ENGINE_LOST});
             for (const auto& job : state->jobs)
-                state->events.push_back(job.terminal(XSG_ENGINE_LOST));
+                state->events.push_back(job.terminal(XSPEAK_ENGINE_LOST));
             state->active.reset();
             state->jobs.clear();
             state->loaded_model.clear();
@@ -667,60 +670,60 @@ Service::~Service() {
     impl_->worker.join();
 }
 
-std::uint32_t Service::request(int client, XsgRequest& request, const Json& defaults) {
-    if (request.version != XSG_ABI_VERSION || request.struct_size < sizeof(XsgRequest)) return XSG_BAD_ABI;
+std::uint32_t Service::request(int client, XSpeakRequest& request, const Json& defaults) {
+    if (request.version != XSPEAK_ABI_VERSION || request.struct_size < sizeof(XSpeakRequest)) return XSPEAK_BAD_ABI;
     request.ready = ready();
     request.busy = busy();
     try {
         switch (request.operation) {
-        case XSG_GET_STATUS: return XSG_OK;
-        case XSG_GET_CAPABILITIES: {
-            if (!request.ready) return XSG_UNAVAILABLE;
+        case XSPEAK_GET_STATUS: return XSPEAK_OK;
+        case XSPEAK_GET_CAPABILITIES: {
+            if (!request.ready) return XSPEAK_UNAVAILABLE;
             const auto value = catalog().dump();
             request.result_bytes = std::uint32_t(value.size() + 1);
-            if (!request.result || request.result_capacity < request.result_bytes) return XSG_OUTPUT_LIMIT;
+            if (!request.result || request.result_capacity < request.result_bytes) return XSPEAK_OUTPUT_LIMIT;
             std::memcpy(request.result, value.c_str(), request.result_bytes);
-            return XSG_OK;
+            return XSPEAK_OK;
         }
-        case XSG_SPEAK:
-            return submit(client, bytes(request.text, XSG_MAX_TEXT_BYTES), request_options(request, defaults),
+        case XSPEAK_SPEAK:
+            return submit(client, bytes(request.text, XSPEAK_MAX_TEXT_BYTES), request_options(request, defaults),
                           request.delivery, request.request_id);
-        case XSG_CANCEL: return cancel(client, request.request_id);
-        default: return XSG_BAD_REQUEST;
+        case XSPEAK_CANCEL: return cancel(client, request.request_id);
+        default: return XSPEAK_BAD_REQUEST;
         }
-    } catch (const std::exception&) { return XSG_BAD_REQUEST; }
+    } catch (const std::exception&) { return XSPEAK_BAD_REQUEST; }
 }
 
 std::uint32_t Service::submit(int client, std::string text, Json options, std::uint32_t delivery,
                               std::uint64_t& id, bool preview) {
-    if (text.empty() || text.size() > XSG_MAX_TEXT_BYTES || text.find_first_not_of(" \r\n\t") == std::string::npos)
-        return XSG_BAD_REQUEST;
+    if (text.empty() || text.size() > XSPEAK_MAX_TEXT_BYTES || text.find_first_not_of(" \r\n\t") == std::string::npos)
+        return XSPEAK_BAD_REQUEST;
     std::lock_guard lock(impl_->mutex);
-    if (!impl_->running) return XSG_UNAVAILABLE;
-    if (impl_->models.pending) return XSG_BUSY;
-    if (impl_->jobs.size() >= 8 || impl_->events.size() >= max_events) return XSG_BUSY;
+    if (!impl_->running) return XSPEAK_UNAVAILABLE;
+    if (impl_->models.pending) return XSPEAK_BUSY;
+    if (impl_->jobs.size() >= 8 || impl_->events.size() >= max_events) return XSPEAK_BUSY;
     const auto model_id = options.value("model", "phonon-40m-en");
     const auto& models = impl_->catalog.at("models");
     const auto model = std::find_if(models.begin(), models.end(), [&](const Json& m) {
         return m.value("id", "") == model_id && m.value("available", false);
     });
-    if (model == models.end()) return XSG_MODEL_UNAVAILABLE;
-    if (options.value("guidance", 1.) != 1. && !model->value("guidance", false)) return XSG_INCOMPATIBLE;
+    if (model == models.end()) return XSPEAK_MODEL_UNAVAILABLE;
+    if (options.value("guidance", 1.) != 1. && !model->value("guidance", false)) return XSPEAK_INCOMPATIBLE;
     const auto voice_id = options.value("voice", "default");
     const auto& voices = impl_->catalog.at("voices");
     const auto voice = std::find_if(voices.begin(), voices.end(), [&](const Json& v) { return v.value("voice_id", "") == voice_id; });
-    if (voice == voices.end() && voice_id != "default") return XSG_INCOMPATIBLE;
+    if (voice == voices.end() && voice_id != "default") return XSPEAK_INCOMPATIBLE;
     const auto language = options.value("language", voice == voices.end() ? "en" : voice->value("language", "en"));
     const auto& languages = model->at("languages");
     if (std::find(languages.begin(), languages.end(), language) == languages.end() ||
-        (voice != voices.end() && voice->value("language", "") != language)) return XSG_INCOMPATIBLE;
+        (voice != voices.end() && voice->value("language", "") != language)) return XSPEAK_INCOMPATIBLE;
     auto message = Json{{"type",preview ? "preview" : "speak"}, {"id",impl_->next_id},
                         {"text",std::move(text)}, {"options",std::move(options)}};
-    if (message.dump().size() >= 128 * 1024) return XSG_BAD_REQUEST;
+    if (message.dump().size() >= 128 * 1024) return XSPEAK_BAD_REQUEST;
     id = impl_->next_id++;
     impl_->jobs.push_back({client,id,delivery,std::move(message),preview,Clock::now(),{}});
     impl_->changed.notify_one();
-    return XSG_OK;
+    return XSPEAK_OK;
 }
 
 std::uint32_t Service::cancel(int client, std::uint64_t id) {
@@ -728,17 +731,17 @@ std::uint32_t Service::cancel(int client, std::uint64_t id) {
     if (impl_->active == std::make_pair(client, id)) {
         impl_->cancellation = id;
         impl_->events.erase(std::remove_if(impl_->events.begin(), impl_->events.end(), [&](const Event& e) {
-            return e.client == client && e.id == id && e.kind == XSG_AUDIO;
+            return e.client == client && e.id == id && e.kind == XSPEAK_AUDIO;
         }), impl_->events.end());
         impl_->changed.notify_one();
-        return XSG_OK;
+        return XSPEAK_OK;
     }
     auto found = std::find_if(impl_->jobs.begin(), impl_->jobs.end(),
         [&](const Job& job) { return job.client == client && job.id == id; });
-    if (found == impl_->jobs.end()) return XSG_NOT_FOUND;
-    impl_->events.push_back(found->terminal(XSG_CANCELLED));
+    if (found == impl_->jobs.end()) return XSPEAK_NOT_FOUND;
+    impl_->events.push_back(found->terminal(XSPEAK_CANCELLED));
     impl_->jobs.erase(found);
-    return XSG_OK;
+    return XSPEAK_OK;
 }
 
 bool Service::request_queued(int client, std::uint64_t id) const {
@@ -805,6 +808,10 @@ void Service::set_engine_threads(unsigned threads) {
     std::lock_guard lock(impl_->mutex);
     impl_->requested_threads = threads;
 }
+void Service::set_synthesis_timeouts(SynthesisTimeouts timeouts) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->synthesis_timeouts = timeouts;
+}
 std::vector<Incident> Service::recent_incidents() const {
     std::lock_guard lock(impl_->mutex);
     return {impl_->incidents.begin(), impl_->incidents.end()};
@@ -823,10 +830,10 @@ void Service::schedule_preload(Json options) {
     impl_->changed.notify_one();
 }
 std::uint32_t Service::configure_models(ModelsAction action, std::string path) {
-    if (path.size() > 8192 || path.find('\0') != std::string::npos) return XSG_BAD_REQUEST;
+    if (path.size() > 8192 || path.find('\0') != std::string::npos) return XSPEAK_BAD_REQUEST;
     std::lock_guard lock(impl_->mutex);
-    if (!impl_->running) return XSG_UNAVAILABLE;
-    if (impl_->models.pending || impl_->active || impl_->preload_in_flight || !impl_->jobs.empty()) return XSG_BUSY;
+    if (!impl_->running) return XSPEAK_UNAVAILABLE;
+    if (impl_->models.pending || impl_->active || impl_->preload_in_flight || !impl_->jobs.empty()) return XSPEAK_BUSY;
     using Action = ModelsAction;
     const char* name = action == Action::Apply ? "apply" : action == Action::Default ? "default" :
                        action == Action::Rescan ? "rescan" : "browse";
@@ -835,7 +842,7 @@ std::uint32_t Service::configure_models(ModelsAction action, std::string path) {
     impl_->models.pending = true;
     impl_->models.error.clear();
     impl_->changed.notify_one();
-    return XSG_OK;
+    return XSPEAK_OK;
 }
 Json Service::profile() const {
     std::lock_guard lock(impl_->mutex);

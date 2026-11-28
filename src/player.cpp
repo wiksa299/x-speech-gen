@@ -1,5 +1,5 @@
 #include "player.hpp"
-#include "xspeech_gen.h"
+#include "xspeech_speak.h"
 
 #define MINIAUDIO_IMPLEMENTATION
 #define MA_NO_DECODING
@@ -13,11 +13,11 @@
 #include <mutex>
 #include <thread>
 
-namespace xsg {
+namespace xspeak {
 struct Player::State {
     mutable std::mutex mutex;
     std::condition_variable changed;
-    static constexpr std::size_t capacity = XSG_SAMPLE_RATE * 60;
+    static constexpr std::size_t capacity = XSPEAK_SAMPLE_RATE * 60;
     std::unique_ptr<float[]> pcm;
     std::size_t read = 0;
     std::size_t written = 0;
@@ -57,7 +57,7 @@ struct Player::State {
                 auto config = ma_device_config_init(ma_device_type_playback);
                 config.playback.format = ma_format_f32;
                 config.playback.channels = 1;
-                config.sampleRate = XSG_SAMPLE_RATE;
+                config.sampleRate = XSPEAK_SAMPLE_RATE;
                 config.pUserData = this;
                 config.dataCallback = &State::audio;
                 lock.unlock();

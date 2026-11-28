@@ -14,7 +14,7 @@
 #include <string_view>
 #include <utility>
 
-namespace xsg {
+namespace xspeak {
 
 class Locale;
 
@@ -81,4 +81,4 @@ private:
     float frame_time_ = 0;
 };
 
-} // namespace xsg
+} // namespace xspeak

@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-namespace xsg {
+namespace xspeak {
 
 namespace {
 class Context {
@@ -196,7 +196,7 @@ void Window::load_locale(Locale& locale, const fs::path& root, int selection) {
         build_fonts();
         if (atlas.Build() && has_glyphs()) return;
     }
-    const auto warning = "X-Speech Gen: No system font covers the " + code + " interface catalog. Using English.\n";
+    const auto warning = "X-Speech Speak: No system font covers the " + code + " interface catalog. Using English.\n";
     XPLMDebugString(warning.c_str());
     locale.load(root, 1);
     locale_font_ = {};
@@ -404,7 +404,7 @@ void Window::position(int x, int y) {
 
 void Window::draw_cb(XPLMWindowID, void* data) {
     try { static_cast<Window*>(data)->draw(); }
-    catch (const std::exception&) { XPLMDebugString("X-Speech Gen: window rendering failed\n"); }
+    catch (const std::exception&) { XPLMDebugString("X-Speech Speak: window rendering failed\n"); }
 }
 
 int Window::click_cb(XPLMWindowID, int x, int y, XPLMMouseStatus status, void* data) {
@@ -491,7 +491,7 @@ void Window::draw() {
     ImGui::SetNextWindowSize(io.DisplaySize);
     constexpr auto flags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings;
-    ImGui::Begin("##xsg", nullptr, flags);
+    ImGui::Begin("##xspeak", nullptr, flags);
     try { draw_content_(); }
     catch (const std::exception&) {
         const bool recovery_asserts = io.ConfigErrorRecoveryEnableAssert;
@@ -534,4 +534,4 @@ void Window::draw() {
     }
 }
 
-} // namespace xsg
+} // namespace xspeak

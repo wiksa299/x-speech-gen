@@ -38,7 +38,7 @@ jobs:
       - name: Fetch the public English model for integration tests
         run: python packaging/assets.py build/test-models --model phonon-31m-en --fetch
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DXSG_TEST_MODELS=${{ github.workspace }}/build/test-models"
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DXSPEAK_TEST_MODELS=${{ github.workspace }}/build/test-models"
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: CTest
@@ -52,5 +52,5 @@ jobs:
         run: cmake -E tar cf ../binaries.zip --format=zip .
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: x-speech-gen-tools-${{ matrix.name }}
+          name: x-speech-speak-tools-${{ matrix.name }}
           path: build/binaries.zip

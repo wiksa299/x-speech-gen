@@ -3,7 +3,7 @@
 #include <optional>
 #include <string>
 
-namespace xsg {
+namespace xspeak {
 bool copy_clipboard_text(const std::string& text);
 std::optional<std::string> paste_clipboard_text();
 }

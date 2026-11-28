@@ -22,6 +22,7 @@
 #include <deque>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <memory>
 #include <map>
 #include <optional>
@@ -29,7 +30,7 @@
 #include <utility>
 
 namespace {
-using namespace xsg;
+using namespace xspeak;
 Locale ui;
 const char* default_model = "phonon-40m-en";
 constexpr int local_client = -100;
@@ -103,10 +104,12 @@ const char* engine_failure_key(EngineFailure failure) {
 struct EnginePreferences {
     bool enabled = true;
     unsigned threads = 2;
+    SynthesisTimeouts timeouts;
 };
 
 EnginePreferences read_engine_preferences(const fs::path& path, unsigned available) {
-    EnginePreferences result{true, std::min(2u, available)};
+    EnginePreferences result;
+    result.threads = std::min(2u, available);
     std::ifstream file(path, std::ios::binary);
     char bytes[1024];
     if (!file || file.read(bytes, sizeof(bytes)) || !file.eof() || file.bad()) return result;
@@ -116,6 +119,14 @@ EnginePreferences read_engine_preferences(const fs::path& path, unsigned availab
         result.enabled = saved->get<bool>();
     if (const auto saved = json.find("cpu_threads"); saved != json.end() && saved->is_number_unsigned())
         result.threads = static_cast<unsigned>(std::clamp(saved->get<std::uint64_t>(), std::uint64_t(1), std::uint64_t(available)));
+    const auto read_timeout = [&](const char* key, int& seconds) {
+        const auto saved = json.find(key);
+        if (saved == json.end() || !saved->is_number_unsigned()) return;
+        const auto value = saved->get<std::uint64_t>();
+        if (value > 0 && value <= std::numeric_limits<int>::max()) seconds = static_cast<int>(value);
+    };
+    read_timeout("first_audio_timeout_seconds", result.timeouts.first_audio_seconds);
+    read_timeout("audio_gap_timeout_seconds", result.timeouts.audio_gap_seconds);
     return result;
 }
 
@@ -123,7 +134,10 @@ bool save_engine_preferences(const fs::path& path, EnginePreferences preferences
     auto temporary = path;
     temporary += ".tmp";
     std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-    file << Json{{"enabled", preferences.enabled}, {"cpu_threads", preferences.threads}}.dump(2) << '\n';
+    file << Json{{"enabled", preferences.enabled},
+                 {"cpu_threads", preferences.threads},
+                 {"first_audio_timeout_seconds", preferences.timeouts.first_audio_seconds},
+                 {"audio_gap_timeout_seconds", preferences.timeouts.audio_gap_seconds}}.dump(2) << '\n';
     file.close();
     std::error_code error;
     if (file) {
@@ -174,7 +188,7 @@ struct RequestActivity {
     double first_ms = -1.;
     std::size_t chunks = 0, samples = 0;
     double queue_ms = -1., total_ms = 0.;
-    std::uint32_t status = XSG_OK;
+    std::uint32_t status = XSPEAK_OK;
     std::string detail;
 
     double elapsed_ms() const {
@@ -193,7 +207,7 @@ public:
     void disable();
     void poll();
     void draw();
-    void request(XPLMPluginID client, XsgRequest& request);
+    void request(XPLMPluginID client, XSpeakRequest& request);
 
 private:
     void load_profile();
@@ -223,6 +237,7 @@ private:
     fs::path locale_root, locale_preferences, engine_preferences_path;
     const unsigned available_threads = std::max(1u, std::thread::hardware_concurrency());
     EnginePreferences engine_preferences;
+    SynthesisTimeouts timeout_draft;
     bool engine_preferences_failed = false;
     int xplane_version = 0, sdk_version = 0;
     int interface_language = 0, requested_language = 0;
@@ -243,7 +258,7 @@ private:
     std::uint64_t local_request = 0;
     LocalAction local_action = LocalAction::Pronunciation;
     bool cancelling_preview = false;
-    int test_profile = XSG_DEFAULT_RADIO_PROFILE, activity_filter = 0;
+    int test_profile = XSPEAK_DEFAULT_RADIO_PROFILE, activity_filter = 0;
 
     Json options() const {
         return {{"model",model}, {"language",language}, {"voice",voice},
@@ -265,11 +280,11 @@ private:
     static float tick(float, float, int, void* ref) {
         auto provider = static_cast<Provider*>(ref)->shared_from_this();
         try { provider->poll(); } catch (const std::exception&) {
-            XPLMDebugString("X-Speech Gen: event dispatch failed\n");
+            XPLMDebugString("X-Speech Speak: event dispatch failed\n");
         }
         return -1.f;
     }
-    static void menu_click(void* ref, void*) { static_cast<Provider*>(ref)->window->show("X-Speech Gen"); }
+    static void menu_click(void* ref, void*) { static_cast<Provider*>(ref)->window->show("X-Speech Speak"); }
 };
 
 std::shared_ptr<Provider> provider;
@@ -280,29 +295,31 @@ void Provider::enable() {
     XPLMGetPluginInfo(XPLMGetMyID(), nullptr, file, nullptr, nullptr);
     auto root = fs::u8path(file).parent_path().parent_path();
 #ifdef _WIN32
-    auto executable = root / "bin" / "xsg-engine.exe";
+    auto executable = root / "bin" / "xspeak-engine.exe";
 #else
-    auto executable = root / "bin" / "xsg-engine";
+    auto executable = root / "bin" / "xspeak-engine";
 #endif
     locale_root = root;
     locale_preferences = interface_preferences_path();
     interface_language = requested_language = read_interface_language(locale_preferences);
     auto models = root;
-    if (const char* override_root = std::getenv("XSG_MODEL_ROOT")) models = fs::u8path(override_root);
+    if (const char* override_root = std::getenv("XSPEAK_MODEL_ROOT")) models = fs::u8path(override_root);
     window = std::make_unique<Window>([this] { draw(); }, 660, 610, root / "NotoSans-Regular.ttf", true, 480);
     window->load_locale(ui, root, interface_language);
     player = std::make_unique<Player>();
-    auto preferences = fs::u8path(prefs).parent_path() / "X-Speech-Gen.json";
-    engine_preferences_path = preferences.parent_path() / "X-Speech-Gen-engine.json";
+    auto preferences = fs::u8path(prefs).parent_path() / "X-Speech-Speak.json";
+    engine_preferences_path = preferences.parent_path() / "X-Speech-Speak-engine.json";
     engine_preferences = read_engine_preferences(engine_preferences_path, available_threads);
+    timeout_draft = engine_preferences.timeouts;
     XPLMHostApplicationID host{};
     XPLMGetVersions(&xplane_version, &sdk_version, &host);
     service = std::make_unique<Service>(std::move(executable), std::move(models), preferences,
         Service::default_idle_timeout, ui.engine_strings(),
         engine_preferences.enabled ? EngineMode::Enabled : EngineMode::Disabled, engine_preferences.threads);
+    service->set_synthesis_timeouts(engine_preferences.timeouts);
     accepting = true;
-    menu_item = XPLMAppendMenuItem(XPLMFindPluginsMenu(), "X-Speech Gen", nullptr, 0);
-    menu = XPLMCreateMenu("X-Speech Gen", XPLMFindPluginsMenu(), menu_item, menu_click, this);
+    menu_item = XPLMAppendMenuItem(XPLMFindPluginsMenu(), "X-Speech Speak", nullptr, 0);
+    menu = XPLMCreateMenu("X-Speech Speak", XPLMFindPluginsMenu(), menu_item, menu_click, this);
     settings_item = XPLMAppendMenuItem(menu, ui.text("menu.settings"), nullptr, 0);
     XPLMRegisterFlightLoopCallback(tick, -1.f, this);
 }
@@ -314,8 +331,8 @@ void Provider::disable() {
     if (menu_item >= 0) XPLMRemoveMenuItem(XPLMFindPluginsMenu(), menu_item);
     for (const auto& entry : owners) {
         if (!XPLMIsPluginEnabled(entry.second.client)) continue;
-        XsgEvent update{XSG_ABI_VERSION, sizeof(XsgEvent), XSG_DONE, XSG_ENGINE_LOST, entry.first, 0, nullptr, 0, nullptr};
-        XPLMSendMessageToPlugin(entry.second.client, XSG_MESSAGE_EVENT, &update);
+        XSpeakEvent update{XSPEAK_ABI_VERSION, sizeof(XSpeakEvent), XSPEAK_DONE, XSPEAK_ENGINE_LOST, entry.first, 0, nullptr, 0, nullptr};
+        XPLMSendMessageToPlugin(entry.second.client, XSPEAK_MESSAGE_EVENT, &update);
     }
     owners.clear();
     service.reset();
@@ -323,18 +340,18 @@ void Provider::disable() {
     window.reset();
 }
 
-void Provider::request(XPLMPluginID client, XsgRequest& input) {
-    if (!accepting || !service) { input.status = XSG_UNAVAILABLE; return; }
+void Provider::request(XPLMPluginID client, XSpeakRequest& input) {
+    if (!accepting || !service) { input.status = XSPEAK_UNAVAILABLE; return; }
     load_profile();
-    if (!profile_loaded && input.operation == XSG_SPEAK) { input.status = XSG_UNAVAILABLE; return; }
+    if (!profile_loaded && input.operation == XSPEAK_SPEAK) { input.status = XSPEAK_UNAVAILABLE; return; }
     const auto accepted = Clock::now();
     const auto status = service->request(client, input, options());
     input.status = status;
-    if (status == XSG_OK && input.operation == XSG_CANCEL) {
+    if (status == XSPEAK_OK && input.operation == XSPEAK_CANCEL) {
         const auto it = owners.find(input.request_id);
         if (it != owners.end()) it->second.cancelled = true;
     }
-    if (status == XSG_OK && input.operation == XSG_SPEAK) {
+    if (status == XSPEAK_OK && input.operation == XSPEAK_SPEAK) {
         char name[256]{};
         XPLMGetPluginInfo(client, name, nullptr, nullptr, nullptr);
         clients.insert_or_assign(client, name);
@@ -459,36 +476,36 @@ void Provider::poll() {
         if (event.client == local_client) {
             if (event.id != local_request) continue;
             auto& feedback = local_action == LocalAction::Voice ? voice_info : info;
-            if (event.kind == XSG_AUDIO) player->append(event.samples.data(), event.samples.size());
-            else if (event.kind == preview_event || (event.kind == XSG_DONE && local_action == LocalAction::Pronunciation)) {
-                if (!cancelling_preview && event.status == XSG_OK) prepared = event.detail;
-                else if (event.status != XSG_OK && !(cancelling_preview && event.status == XSG_CANCELLED))
+            if (event.kind == XSPEAK_AUDIO) player->append(event.samples.data(), event.samples.size());
+            else if (event.kind == preview_event || (event.kind == XSPEAK_DONE && local_action == LocalAction::Pronunciation)) {
+                if (!cancelling_preview && event.status == XSPEAK_OK) prepared = event.detail;
+                else if (event.status != XSPEAK_OK && !(cancelling_preview && event.status == XSPEAK_CANCELLED))
                     feedback = event.detail.empty() ? ui.text(status_key(event.status)) : event.detail;
                 local_request = 0;
                 cancelling_preview = false;
             } else if (event.kind == prepared_event) {
-                if (event.status == XSG_OK && local_action != LocalAction::Voice) prepared = event.detail;
-                if (event.status != XSG_OK) feedback = event.detail.empty() ? ui.text(status_key(event.status)) : event.detail;
+                if (event.status == XSPEAK_OK && local_action != LocalAction::Voice) prepared = event.detail;
+                if (event.status != XSPEAK_OK) feedback = event.detail.empty() ? ui.text(status_key(event.status)) : event.detail;
             } else {
-                player->finish(event.status == XSG_OK);
+                player->finish(event.status == XSPEAK_OK);
                 local_request = 0;
-                if (event.status != XSG_OK) feedback = event.detail.empty() ? ui.text(status_key(event.status)) : event.detail;
+                if (event.status != XSPEAK_OK) feedback = event.detail.empty() ? ui.text(status_key(event.status)) : event.detail;
             }
-            if ((event.kind == prepared_event || event.kind == preview_event) && event.status == XSG_OK)
+            if ((event.kind == prepared_event || event.kind == preview_event) && event.status == XSPEAK_OK)
                 window->include_glyphs(prepared);
             continue;
         }
         const auto found = owners.find(event.id);
         if (found == owners.end() || found->second.client != event.client || !XPLMIsPluginEnabled(event.client)) continue;
         auto& row = found->second;
-        const XsgEvent update{XSG_ABI_VERSION, sizeof(XsgEvent), event.kind, event.status, event.id, event.offset,
+        const XSpeakEvent update{XSPEAK_ABI_VERSION, sizeof(XSpeakEvent), event.kind, event.status, event.id, event.offset,
             event.samples.data(), std::uint32_t(event.samples.size()), event.detail.empty() ? nullptr : event.detail.c_str()};
-        if (event.kind == XSG_AUDIO) {
+        if (event.kind == XSPEAK_AUDIO) {
             if (row.cancelled) continue;
             if (!row.chunks) row.first_ms = row.elapsed_ms();
             ++row.chunks;
             row.samples += event.samples.size();
-        } else if (event.kind == XSG_DONE) {
+        } else if (event.kind == XSPEAK_DONE) {
             row.total_ms = row.elapsed_ms();
             row.queue_ms = event.queue_ms;
             row.status = event.status;
@@ -497,7 +514,7 @@ void Provider::poll() {
             activity.emplace_front(event.id, std::move(row));
             owners.erase(found);
         }
-        XPLMSendMessageToPlugin(event.client, XSG_MESSAGE_EVENT, const_cast<XsgEvent*>(&update));
+        XPLMSendMessageToPlugin(event.client, XSPEAK_MESSAGE_EVENT, const_cast<XSpeakEvent*>(&update));
     }
 }
 
@@ -505,14 +522,14 @@ void Provider::start_local(LocalAction action) {
     const bool voice_preview = action == LocalAction::Voice;
     const bool prepare_only = action == LocalAction::Pronunciation;
     auto selected = options();
-    if (!voice_preview && test_profile != XSG_DEFAULT_RADIO_PROFILE)
-        selected["radio_profile"] = test_profile == XSG_FAA ? "faa" : "sera";
+    if (!voice_preview && test_profile != XSPEAK_DEFAULT_RADIO_PROFILE)
+        selected["radio_profile"] = test_profile == XSPEAK_FAA ? "faa" : "sera";
     auto& feedback = voice_preview ? voice_info : info;
     feedback.clear();
     if (!voice_preview) prepared.clear();
     const auto status = service->submit(local_client, voice_preview ? selected_language().sample : text,
-        std::move(selected), prepare_only ? XSG_COMPLETE : XSG_STREAM, local_request, prepare_only);
-    if (status == XSG_OK) {
+        std::move(selected), prepare_only ? XSPEAK_COMPLETE : XSPEAK_STREAM, local_request, prepare_only);
+    if (status == XSPEAK_OK) {
         local_action = action;
         if (!prepare_only) player->begin();
     } else {
@@ -551,12 +568,19 @@ void Provider::draw_models_folder(bool ready) {
         window->section_heading(ui.text("folder.title"));
         const auto change = [&](ModelsAction action) {
             const auto status = service->configure_models(action, action == ModelsAction::Apply ? folder_draft : "");
-            folder_feedback = status == XSG_OK ? "" :
-                status == XSG_BUSY ? ui.text("folder.wait") : ui.text(status_key(status));
+            folder_feedback = status == XSPEAK_OK ? "" :
+                status == XSPEAK_BUSY ? ui.text("folder.wait") : ui.text(status_key(status));
         };
-        ImGui::BeginDisabled(!ready || service->busy());
+        const bool controls_disabled = !ready || service->busy();
+        ImGui::BeginDisabled(controls_disabled);
         ImGui::SetNextItemWidth(-1);
         window->edit_text("##models-path", folder_draft, 0, ui.text("folder.hint"));
+        ImGui::EndDisabled();
+        if (!folder.path.empty() && folder_draft != folder.path) {
+            const auto active = ui.format("folder.active", {{"path", folder.path}});
+            ImGui::TextWrapped("%s", active.c_str());
+        }
+        ImGui::BeginDisabled(controls_disabled);
         ImGui::BeginDisabled(folder_draft.empty() || folder_draft == folder.path);
         if (ImGui::Button(ui.label("folder.apply"))) change(ModelsAction::Apply);
         ImGui::EndDisabled();
@@ -566,10 +590,6 @@ void Provider::draw_models_folder(bool ready) {
         if (next_action_button(ui.label("folder.rescan"))) change(ModelsAction::Rescan);
         if (next_action_button(ui.label("folder.reset"))) change(ModelsAction::Default);
         ImGui::EndDisabled();
-        if (!folder.path.empty() && folder_draft != folder.path) {
-            const auto active = ui.format("folder.active", {{"path", folder.path}});
-            ImGui::TextWrapped("%s", active.c_str());
-        }
         if (folder.pending) ImGui::TextDisabled("%s", ui.text("folder.pending"));
         else if (!folder_feedback.empty()) ImGui::TextWrapped("%s", folder_feedback.c_str());
         else if (!folder.error.empty()) ImGui::TextWrapped("%s", folder.error.c_str());
@@ -629,6 +649,57 @@ void Provider::draw_engine_settings() {
         same_line_if_fits(ImGui::CalcTextSize(available.c_str()).x);
         ImGui::TextWrapped("%s", available.c_str());
         ImGui::TextWrapped("%s", ui.text("engine.threads_hint"));
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(!enabled || suspended || engine.restarting);
+        struct TimeoutField {
+            const char* label;
+            const char* id;
+            int& draft;
+            int& saved;
+        };
+        const TimeoutField fields[] = {
+            {ui.text("engine.first_audio_timeout"), "##first-audio-timeout",
+                timeout_draft.first_audio_seconds, engine_preferences.timeouts.first_audio_seconds},
+            {ui.text("engine.audio_gap_timeout"), "##audio-gap-timeout",
+                timeout_draft.audio_gap_seconds, engine_preferences.timeouts.audio_gap_seconds}
+        };
+        bool timeouts_changed = false;
+        const auto draw_timeout = [&](const TimeoutField& field) {
+            ImGui::SetNextItemWidth(84.f);
+            ImGui::InputInt(field.id, &field.draft, 0);
+            const bool commit = ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::SameLine();
+            ImGui::TextUnformatted("s");
+            if (!commit) return;
+            if (field.draft < 1) field.draft = field.saved;
+            if (field.draft == field.saved) return;
+            field.saved = field.draft;
+            timeouts_changed = true;
+        };
+        if (ImGui::GetContentRegionAvail().x >= 430.f) {
+            if (ImGui::BeginTable("synthesis-timeouts", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame)) {
+                for (const auto& field : fields) {
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(field.label);
+                }
+                ImGui::TableNextRow();
+                for (const auto& field : fields) {
+                    ImGui::TableNextColumn();
+                    draw_timeout(field);
+                }
+                ImGui::EndTable();
+            }
+        } else {
+            for (const auto& field : fields) {
+                ImGui::TextUnformatted(field.label);
+                draw_timeout(field);
+            }
+        }
+        if (timeouts_changed) {
+            service->set_synthesis_timeouts(engine_preferences.timeouts);
+            engine_preferences_failed = !save_engine_preferences(engine_preferences_path, engine_preferences);
+        }
+        ImGui::TextWrapped("%s", ui.text("engine.timeout_hint"));
         ImGui::EndDisabled();
         if (engine_preferences_failed) ImGui::TextWrapped("%s", ui.text("error.preferences"));
     }
@@ -878,13 +949,13 @@ void Provider::draw_activity() {
     bool visible = false;
     for (const auto& entry : activity) {
         const auto& row = entry.second;
-        const bool stream = row.delivery == XSG_STREAM;
+        const bool stream = row.delivery == XSPEAK_STREAM;
         if ((activity_filter == 1 && !stream) || (activity_filter == 2 && stream)) continue;
         visible = true;
         const auto id = std::to_string(entry.first);
         ImGui::PushID(id.c_str());
-        const char* status = row.status == XSG_OK ? ui.text("activity.completed") :
-                             row.chunks && row.status != XSG_CANCELLED ? ui.text("activity.interrupted") : ui.text(status_key(row.status));
+        const char* status = row.status == XSPEAK_OK ? ui.text("activity.completed") :
+                             row.chunks && row.status != XSPEAK_CANCELLED ? ui.text("activity.interrupted") : ui.text(status_key(row.status));
         if (ImGui::BeginChild("request", {}, card_flags)) {
             const bool open = ImGui::TreeNodeEx("detail", ImGuiTreeNodeFlags_SpanAvailWidth,
                 "%s  ·  %s", row.name.c_str(), status);
@@ -906,12 +977,12 @@ void Provider::draw_activity() {
                 }
                 if (row.chunks) {
                     char seconds[32]{};
-                    std::snprintf(seconds, sizeof(seconds), "%.2f", double(row.samples) / XSG_SAMPLE_RATE);
+                    std::snprintf(seconds, sizeof(seconds), "%.2f", double(row.samples) / XSPEAK_SAMPLE_RATE);
                     const auto summary = ui.format(stream ? "activity.blocks" : "activity.buffer",
                         {{"count", std::to_string(row.chunks)}, {"seconds", seconds}});
                     ImGui::TextWrapped("%s", summary.c_str());
                 }
-                if (row.status != XSG_OK)
+                if (row.status != XSPEAK_OK)
                     ImGui::TextWrapped("%s", row.detail.empty() ? ui.text(status_key(row.status)) : row.detail.c_str());
                 ImGui::TreePop();
             }
@@ -935,24 +1006,24 @@ void Provider::draw_diagnostic() {
     if (!engine.phonon_version.empty()) engine_version = "Phonon " + engine.phonon_version;
     if (!engine.version.empty()) {
         if (!engine_version.empty()) engine_version += " · ";
-        engine_version += "xsg-engine " + engine.version;
+        engine_version += "xspeak-engine " + engine.version;
     }
     const std::pair<const char*, std::string> fields[] = {
-        {"X-Speech Gen", XSG_VERSION},
+        {"X-Speech Speak", XSPEAK_VERSION},
         {"X-Plane / SDK", std::to_string(xplane_version) + " / " + std::to_string(sdk_version)},
-        {"ABI", std::to_string(XSG_ABI_VERSION)},
+        {"ABI", std::to_string(XSPEAK_ABI_VERSION)},
         {ui.text("diagnostic.engine"), engine_label},
         {ui.text("diagnostic.engine_version"), engine_version.empty() ? "—" : engine_version},
         {ui.text("engine.threads"), engine.threads ? std::to_string(engine.threads) : "—"},
         {ui.text("voice.model"), loaded_model},
         {ui.text("diagnostic.model_state"), ui.text(model_state_key(model_status.state))},
-        {ui.text("diagnostic.audio"), ui.format("diagnostic.audio_format", {{"rate", std::to_string(XSG_SAMPLE_RATE)}})},
+        {ui.text("diagnostic.audio"), ui.format("diagnostic.audio_format", {{"rate", std::to_string(XSPEAK_SAMPLE_RATE)}})},
         {ui.text("diagnostic.settings_storage"), storage_failed ? ui.text("error.preferences") : "OK"}
     };
     const auto incidents = service->recent_incidents();
     const auto incident_lines = [&](const Incident& incident) {
-        const auto* code = incident.status == XSG_ENGINE_LOST ? "XSG_ENGINE_LOST" :
-            incident.status == XSG_TIMEOUT ? "XSG_TIMEOUT" : "XSG_ENGINE_ERROR";
+        const auto* code = incident.status == XSPEAK_ENGINE_LOST ? "XSPEAK_ENGINE_LOST" :
+            incident.status == XSPEAK_TIMEOUT ? "XSPEAK_TIMEOUT" : "XSPEAK_ENGINE_ERROR";
         const auto* message = incident.source == IncidentSource::Model ? "diagnostic.preload_failed" :
             incident.source == IncidentSource::Pronunciation ? "diagnostic.preparation_failed" :
             status_key(incident.status);
@@ -1064,7 +1135,7 @@ void Provider::draw() {
 }
 
 PLUGIN_API int XPluginStart(char* name, char* signature, char* description) {
-    metadata(name, signature, description, "X-Speech Gen", XSG_PROVIDER_SIGNATURE, "Offline text to speech for X-Plane plugins");
+    metadata(name, signature, description, "X-Speech Speak", XSPEAK_PROVIDER_SIGNATURE, "Offline text to speech for X-Plane plugins");
     XPLMEnableFeature("XPLM_USE_NATIVE_PATHS", 1);
     return 1;
 }
@@ -1080,24 +1151,24 @@ PLUGIN_API int XPluginEnable() {
     } catch (const std::exception&) {
         if (provider) provider->disable();
         provider.reset();
-        XPLMDebugString("X-Speech Gen: enable failed\n");
+        XPLMDebugString("X-Speech Speak: enable failed\n");
         return 0;
     }
 }
 PLUGIN_API void XPluginDisable() { XPluginStop(); }
 PLUGIN_API void XPluginReceiveMessage(XPLMPluginID sender, int message, void* parameter) {
-    if (!provider || message != XSG_MESSAGE_REQUEST || !parameter) return;
-    // Inspect the stable header before interpreting the payload as this ABI's XsgRequest.
+    if (!provider || message != XSPEAK_MESSAGE_REQUEST || !parameter) return;
+    // Inspect the stable header before interpreting the payload as this ABI's XSpeakRequest.
     std::uint32_t header[2];
     std::memcpy(header, parameter, sizeof(header));
     const auto [version, size] = header;
-    constexpr auto status_offset = offsetof(XsgRequest, status);
+    constexpr auto status_offset = offsetof(XSpeakRequest, status);
     if (size < status_offset + sizeof(std::uint32_t)) return;
-    if (version != XSG_ABI_VERSION || size < sizeof(XsgRequest)) {
-        const std::uint32_t status = XSG_BAD_ABI;
+    if (version != XSPEAK_ABI_VERSION || size < sizeof(XSpeakRequest)) {
+        const std::uint32_t status = XSPEAK_BAD_ABI;
         std::memcpy(static_cast<char*>(parameter) + status_offset, &status, sizeof(status));
         return;
     }
-    try { provider->request(sender, *static_cast<XsgRequest*>(parameter)); }
-    catch (const std::exception&) { XPLMDebugString("X-Speech Gen: request failed\n"); }
+    try { provider->request(sender, *static_cast<XSpeakRequest*>(parameter)); }
+    catch (const std::exception&) { XPLMDebugString("X-Speech Speak: request failed\n"); }
 }

@@ -10,9 +10,9 @@
 #include <memory>
 
 namespace {
-xsg::Locale ui;
-std::unique_ptr<xsg::Window> window;
-std::unique_ptr<xsg::Player> player;
+xspeak::Locale ui;
+std::unique_ptr<xspeak::Window> window;
+std::unique_ptr<xspeak::Player> player;
 XPLMMenuID menu = nullptr;
 int menu_item = -1;
 int test_item = -1;
@@ -21,17 +21,17 @@ std::uint64_t pending = 0, samples = 0;
 std::string text = "Runway {runway:09L}, heading {heading:270}. Contact {frequency:118.050}.";
 std::string message;
 bool stream = true;
-int radio_profile = XSG_DEFAULT_RADIO_PROFILE;
+int radio_profile = XSPEAK_DEFAULT_RADIO_PROFILE;
 
 XPLMPluginID service() {
-    return XPLMFindPluginBySignature(XSG_PROVIDER_SIGNATURE);
+    return XPLMFindPluginBySignature(XSPEAK_PROVIDER_SIGNATURE);
 }
 void stop() {
     const auto provider = service();
     if (provider != XPLM_NO_PLUGIN_ID && pending) {
-        auto request = make_request(XSG_CANCEL);
+        auto request = make_request(XSPEAK_CANCEL);
         request.request_id = pending;
-        XPLMSendMessageToPlugin(provider, XSG_MESSAGE_REQUEST, &request);
+        XPLMSendMessageToPlugin(provider, XSPEAK_MESSAGE_REQUEST, &request);
     }
     if (player) player->finish(false);
 }
@@ -42,14 +42,14 @@ void draw() {
     ImGui::Combo(ui.label("diagnostic.profile"), &radio_profile, profiles, IM_ARRAYSIZE(profiles));
     ImGui::BeginDisabled(pending != 0);
     if (ImGui::Button(ui.label("diagnostic.speak"))) {
-        auto request = make_request(XSG_SPEAK);
+        auto request = make_request(XSPEAK_SPEAK);
         request.text = view(text);
-        request.delivery = stream ? XSG_STREAM : XSG_COMPLETE;
+        request.delivery = stream ? XSPEAK_STREAM : XSPEAK_COMPLETE;
         request.radio_profile = std::uint32_t(radio_profile);
         const auto provider = service();
-        if (provider != XPLM_NO_PLUGIN_ID) XPLMSendMessageToPlugin(provider, XSG_MESSAGE_REQUEST, &request);
+        if (provider != XPLM_NO_PLUGIN_ID) XPLMSendMessageToPlugin(provider, XSPEAK_MESSAGE_REQUEST, &request);
         message = ui.text(status_key(request.status));
-        if (request.status == XSG_OK) {
+        if (request.status == XSPEAK_OK) {
             pending = request.request_id;
             samples = 0;
             player->begin();
@@ -67,7 +67,7 @@ void show(void*, void*) { window->show(ui.text("diagnostic.title")); }
 }
 
 PLUGIN_API int XPluginStart(char* name, char* signature, char* description) {
-    metadata(name, signature, description, "X-Speech Gen Diagnostic", xsg::diagnostic_signature, "TTS client and audio playback demonstration");
+    metadata(name, signature, description, "X-Speech Speak Diagnostic", xspeak::diagnostic_signature, "TTS client and audio playback demonstration");
     XPLMEnableFeature("XPLM_USE_NATIVE_PATHS", 1);
     return 1;
 }
@@ -88,14 +88,14 @@ PLUGIN_API int XPluginEnable() {
         const auto provider = service();
         XPLMGetPluginInfo(provider == XPLM_NO_PLUGIN_ID ? XPLMGetMyID() : provider, nullptr, file, nullptr, nullptr);
         auto root = std::filesystem::u8path(file).parent_path().parent_path();
-        if (provider == XPLM_NO_PLUGIN_ID) root = root.parent_path() / "X-Speech-Gen";
+        if (provider == XPLM_NO_PLUGIN_ID) root = root.parent_path() / "X-Speech-Speak";
         locale_root = root;
-        locale_preferences = xsg::interface_preferences_path();
+        locale_preferences = xspeak::interface_preferences_path();
         message.clear();
-        window = std::make_unique<xsg::Window>(draw, 490, 310, root / "NotoSans-Regular.ttf");
-        window->load_locale(ui, root, xsg::read_interface_language(locale_preferences));
+        window = std::make_unique<xspeak::Window>(draw, 490, 310, root / "NotoSans-Regular.ttf");
+        window->load_locale(ui, root, xspeak::read_interface_language(locale_preferences));
         window->include_glyphs(text);
-        player = std::make_unique<xsg::Player>();
+        player = std::make_unique<xspeak::Player>();
         menu_item = XPLMAppendMenuItem(XPLMFindPluginsMenu(), ui.text("diagnostic.title"), nullptr, 0);
         menu = XPLMCreateMenu(ui.text("diagnostic.title"), XPLMFindPluginsMenu(), menu_item, show, nullptr);
         test_item = XPLMAppendMenuItem(menu, ui.text("diagnostic.menu"), nullptr, 0);
@@ -107,8 +107,8 @@ PLUGIN_API int XPluginEnable() {
 }
 PLUGIN_API void XPluginReceiveMessage(XPLMPluginID sender, int kind, void* data) {
     if (sender != service() || !player) return;
-    if (kind == xsg::locale_changed_message) {
-        window->load_locale(ui, locale_root, xsg::read_interface_language(locale_preferences));
+    if (kind == xspeak::locale_changed_message) {
+        window->load_locale(ui, locale_root, xspeak::read_interface_language(locale_preferences));
         message.clear();
         const auto title = ui.text("diagnostic.title");
         XPLMSetMenuItemName(XPLMFindPluginsMenu(), menu_item, title, 0);
@@ -116,15 +116,15 @@ PLUGIN_API void XPluginReceiveMessage(XPLMPluginID sender, int kind, void* data)
         window->set_title(title);
         return;
     }
-    if (kind != XSG_MESSAGE_EVENT || !data) return;
-    const auto& event = *static_cast<const XsgEvent*>(data);
-    if (event.version != XSG_ABI_VERSION || event.struct_size < sizeof(event) || event.request_id != pending) return;
-    if (event.kind == XSG_AUDIO && event.offset == samples && event.samples) {
+    if (kind != XSPEAK_MESSAGE_EVENT || !data) return;
+    const auto& event = *static_cast<const XSpeakEvent*>(data);
+    if (event.version != XSPEAK_ABI_VERSION || event.struct_size < sizeof(event) || event.request_id != pending) return;
+    if (event.kind == XSPEAK_AUDIO && event.offset == samples && event.samples) {
         player->append(event.samples, event.sample_count);
         samples += event.sample_count;
-    } else if (event.kind == XSG_DONE) {
+    } else if (event.kind == XSPEAK_DONE) {
         pending = 0;
-        player->finish(event.status == XSG_OK);
+        player->finish(event.status == XSPEAK_OK);
         message = event.detail ? event.detail : ui.text(status_key(event.status));
     }
 }

@@ -7,7 +7,7 @@
 #include <memory>
 #include <vector>
 
-namespace xsg {
+namespace xspeak {
 
 using Json = nlohmann::json;
 namespace fs = std::filesystem;

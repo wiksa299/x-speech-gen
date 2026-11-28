@@ -74,13 +74,13 @@ def main():
     args = parser.parse_args()
     metadata = json.loads(MANIFEST.read_text(encoding="utf-8"))
     module = {"windows": "win", "linux": "lin", "macos": "mac"}[args.target.split("-")[0]]
-    binaries = [f"X-Speech-Gen/64/{module}.xpl", f"X-Speech-Gen-Diagnostic/64/{module}.xpl",
-                "X-Speech-Gen/bin/xsg-engine" + (".exe" if module == "win" else "")]
-    required = ["README.md", "LICENSE", "xspeech_gen.h", "include/xspeech_gen.h", "licenses/rust/index.tsv",
-                "X-Speech-Gen/NotoSans-Regular.ttf", *binaries]
+    binaries = [f"X-Speech-Speak/64/{module}.xpl", f"X-Speech-Speak-Diagnostic/64/{module}.xpl",
+                "X-Speech-Speak/bin/xspeak-engine" + (".exe" if module == "win" else "")]
+    required = ["README.md", "LICENSE", "xspeech_speak.h", "include/xspeech_speak.h", "licenses/rust/index.tsv",
+                "X-Speech-Speak/NotoSans-Regular.ttf", *binaries]
     catalogs = {"en.json", "fr.json", "es.json"}
-    catalogs.update(path.name for path in (args.install / "X-Speech-Gen/locales").glob("*.json"))
-    required.extend(f"X-Speech-Gen/locales/{name}" for name in sorted(catalogs))
+    catalogs.update(path.name for path in (args.install / "X-Speech-Speak/locales").glob("*.json"))
+    required.extend(f"X-Speech-Speak/locales/{name}" for name in sorted(catalogs))
     missing = [name for name in required if not (args.install / name).is_file()]
     if missing:
         parser.error("Incomplete CMake install: " + ", ".join(missing))
@@ -92,7 +92,7 @@ def main():
         if not matches(args.models / row["path"], row):
             parser.error(f"Asset does not match the release manifest: {row['path']}")
     args.output.mkdir(parents=True, exist_ok=True)
-    path = args.output / f"X-Speech-Gen-{release_version()}-{args.target}.zip"
+    path = args.output / f"X-Speech-Speak-{release_version()}-{args.target}.zip"
     temporary = path.with_suffix(".zip.part")
     try:
         with ZipFile(temporary, "w", compression=ZIP_DEFLATED, compresslevel=3) as zip_file:
@@ -103,8 +103,8 @@ def main():
                     parser.error(f"Staged file is a symbolic link: {file.relative_to(args.install)}")
                 zip_file.write(file, file.relative_to(args.install).as_posix())
             for row in metadata["files"]:
-                zip_file.write(args.models / row["path"], f"X-Speech-Gen/{row['path']}")
-            zip_file.write(MANIFEST, "X-Speech-Gen/asset-manifest.json")
+                zip_file.write(args.models / row["path"], f"X-Speech-Speak/{row['path']}")
+            zip_file.write(MANIFEST, "X-Speech-Speak/asset-manifest.json")
             for notice in sorted(Path(__file__).with_name("notices").iterdir()):
                 if notice.is_file():
                     zip_file.write(notice, f"licenses/{notice.name}")

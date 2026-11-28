@@ -8,7 +8,7 @@
 #include <set>
 #include <string_view>
 
-namespace xsg {
+namespace xspeak {
 namespace {
 const char* simulator_language() {
     switch (XPLMGetLanguage()) {
@@ -42,7 +42,7 @@ std::multiset<std::string> parameters(const std::string& value) {
 std::filesystem::path interface_preferences_path() {
     char path[2048]{};
     XPLMGetPrefsPath(path);
-    return std::filesystem::u8path(path).parent_path() / "X-Speech-Gen-ui.json";
+    return std::filesystem::u8path(path).parent_path() / "X-Speech-Speak-ui.json";
 }
 
 int read_interface_language(const std::filesystem::path& path) {
@@ -100,7 +100,7 @@ void Locale::load(const std::filesystem::path& root, int selection) {
             for (const auto& [key, item] : json.items()) if (english.contains(key)) strings[key] = item;
             return true;
         } catch (const std::exception& error) {
-            const auto message = "X-Speech Gen: " + path.u8string() + ": " + error.what() + "\n";
+            const auto message = "X-Speech Speak: " + path.u8string() + ": " + error.what() + "\n";
             XPLMDebugString(message.c_str());
             return false;
         }

@@ -28,7 +28,7 @@ def process(root, row, fetch, token):
         return
     if not fetch:
         raise ValueError(f"{row['path']}: missing or SHA-256 mismatch")
-    request = Request(row["url"], headers={"User-Agent": "X-Speech-Gen-Packaging/1"})
+    request = Request(row["url"], headers={"User-Agent": "X-Speech-Speak-Packaging/1"})
     if row.get("gated") and token:
         request.add_unredirected_header("Authorization", f"Bearer {token}")
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -14,8 +14,8 @@ https://creativecommons.org/licenses/by-nc/4.0/
 Shared Phonon voice catalog: Apache-2.0.
 https://huggingface.co/gradium/phonon-voices
 
-X-Speech Gen redistributes the upstream files without modification.
-See X-Speech-Gen/asset-manifest.json for exact sources and checksums.
+X-Speech Speak redistributes the upstream files without modification.
+See X-Speech-Speak/asset-manifest.json for exact sources and checksums.
 
 Source code in the provider and the preparation stage includes adaptations
 from X-Speech Rekon and Saywell, both MIT, copyright 2026 wiksa.

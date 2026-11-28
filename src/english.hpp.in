@@ -1,4 +1,4 @@
 #pragma once
-namespace xsg {
-constexpr char english_json[] = R"xsg_json(@XSG_ENGLISH_JSON@)xsg_json";
+namespace xspeak {
+constexpr char english_json[] = R"xspeak_json(@XSPEAK_ENGLISH_JSON@)xspeak_json";
 }

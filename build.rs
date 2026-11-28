@@ -9,5 +9,5 @@ fn main() {
                 .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
         })
         .expect("missing Phonon package version in Cargo.lock");
-    println!("cargo:rustc-env=XSG_PHONON_VERSION={phonon_version}");
+    println!("cargo:rustc-env=XSPEAK_PHONON_VERSION={phonon_version}");
 }

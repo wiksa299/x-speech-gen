@@ -8,7 +8,7 @@
 #include <map>
 #include <thread>
 
-using namespace xsg;
+using namespace xspeak;
 using namespace std::chrono_literals;
 
 void require(bool condition, const char* message) {
@@ -16,7 +16,7 @@ void require(bool condition, const char* message) {
 }
 
 void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
-    const auto scratch = fs::temp_directory_path() / ("xsg-models-" +
+    const auto scratch = fs::temp_directory_path() / ("xspeak-models-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     require(fs::create_directory(scratch), "Could not create folder fixture");
     const auto preferences = scratch / "preferences.json";
@@ -45,7 +45,7 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
         wait_for([&] { return service.ready(); }, "Folder fixture did not start");
         require(service.models_folder().path == scratch.u8string(), "Wrong initial models folder");
         auto change = [&](ModelsAction action, const fs::path& path = {}) {
-            require(service.configure_models(action, path.u8string()) == XSG_OK, "Folder change rejected");
+            require(service.configure_models(action, path.u8string()) == XSPEAK_OK, "Folder change rejected");
             wait_for([&] { return !service.models_folder().pending; }, "Folder change did not finish");
         };
         require(!service.models_folder().error.empty(), "Unreadable catalog did not report an error");
@@ -78,12 +78,12 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
             std::ofstream(preferences) << saved;
         }
         std::uint64_t id = 0;
-        require(service.submit(-1, "{frequency:118.050}", {{"model","phonon-31m-en"}}, XSG_COMPLETE, id, true) == XSG_OK,
+        require(service.submit(-1, "{frequency:118.050}", {{"model","phonon-31m-en"}}, XSPEAK_COMPLETE, id, true) == XSPEAK_OK,
             "Model in the new folder cannot be selected");
         bool previewed = false;
         wait_for([&] {
             for (const auto& event : service.drain()) {
-                require(event.id == id && event.kind == preview_event && event.status == XSG_OK,
+                require(event.id == id && event.kind == preview_event && event.status == XSPEAK_OK,
                     "New folder did not serve the request");
                 previewed = true;
             }
@@ -101,7 +101,7 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
         wait_for([&] { return service.ready(); }, "Folder fixture did not restart");
         require(service.models_folder().path == model_assets.u8string(), "Models folder lost after restart");
         require(service.profile().value("model_idle_minutes", 0) == 12, "Idle delay lost after restart");
-        require(service.configure_models(ModelsAction::Default) == XSG_OK, "Default folder rejected");
+        require(service.configure_models(ModelsAction::Default) == XSPEAK_OK, "Default folder rejected");
         wait_for([&] { return !service.models_folder().pending; }, "Default folder reset did not finish");
         require(service.models_folder().path == scratch.u8string(), "Wrong reset folder");
         std::ifstream file(preferences);
@@ -123,18 +123,18 @@ int main(int argc, char** argv) {
     require(catalog.at("radio_profiles") == Json::array({"sera","faa"}), "Missing radio profiles");
     require(catalog.at("aviation_tags") == 2, "Spelling capability missing");
     std::uint64_t unsupported = 0;
-    require(service.submit(1, "hello", {{"model","phonon-31m-en"},{"guidance",2.}}, XSG_COMPLETE, unsupported) == XSG_INCOMPATIBLE,
+    require(service.submit(1, "hello", {{"model","phonon-31m-en"},{"guidance",2.}}, XSPEAK_COMPLETE, unsupported) == XSPEAK_INCOMPATIBLE,
             "Unsupported guidance was accepted");
 
     std::uint64_t streamed = 0, completed = 0, cancelled = 0;
     const std::string words = "Runway {runway:09L}, heading {heading:270}.";
     const Json options = {{"model","phonon-31m-en"},{"temperature",0.3},{"seed",42}};
-    require(service.submit(10, words, options, XSG_STREAM, streamed) == XSG_OK, "Stream not accepted");
-    require(service.submit(20, words, options, XSG_COMPLETE, completed) == XSG_OK, "Complete not accepted");
-    require(service.submit(20, words, options, XSG_STREAM, cancelled) == XSG_OK, "Cancellation request not accepted");
-    require(service.cancel(10, cancelled) == XSG_NOT_FOUND, "Cancellation from wrong owner");
-    require(service.cancel(20, cancelled) == XSG_OK, "Cancellation failed");
-    require(service.submit(40, words, {{"model","phonon-31m-en"},{"language","fr"}}, XSG_STREAM, cancelled) == XSG_INCOMPATIBLE,
+    require(service.submit(10, words, options, XSPEAK_STREAM, streamed) == XSPEAK_OK, "Stream not accepted");
+    require(service.submit(20, words, options, XSPEAK_COMPLETE, completed) == XSPEAK_OK, "Complete not accepted");
+    require(service.submit(20, words, options, XSPEAK_STREAM, cancelled) == XSPEAK_OK, "Cancellation request not accepted");
+    require(service.cancel(10, cancelled) == XSPEAK_NOT_FOUND, "Cancellation from wrong owner");
+    require(service.cancel(20, cancelled) == XSPEAK_OK, "Cancellation failed");
+    require(service.submit(40, words, {{"model","phonon-31m-en"},{"language","fr"}}, XSPEAK_STREAM, cancelled) == XSPEAK_INCOMPATIBLE,
             "French request accepted on the 40M English preset");
 
     std::map<std::uint64_t, std::vector<float>> pcm;
@@ -144,21 +144,21 @@ int main(int argc, char** argv) {
     while (statuses.size() < 3 && std::chrono::steady_clock::now() < timeout) {
         for (auto& event : service.drain()) {
             require(event.client == (event.id == streamed ? 10 : 20), "Foreign event received");
-            if (event.kind == XSG_AUDIO) {
+            if (event.kind == XSPEAK_AUDIO) {
                 auto& audio = pcm[event.id];
                 require(!statuses.count(event.id) && audio.size() == event.offset, "Audio out of order");
                 audio.insert(audio.end(), event.samples.begin(), event.samples.end());
                 ++chunks[event.id];
-            } else if (event.kind == XSG_DONE) {
+            } else if (event.kind == XSPEAK_DONE) {
                 require(statuses.emplace(event.id, event.status).second, "Duplicate result");
                 queue_ms.emplace(event.id, event.queue_ms);
-                if (event.status != XSG_OK && event.status != XSG_CANCELLED) std::cerr << event.detail << '\n';
+                if (event.status != XSPEAK_OK && event.status != XSPEAK_CANCELLED) std::cerr << event.detail << '\n';
             }
         }
         std::this_thread::sleep_for(4ms);
     }
-    require(statuses.size() == 3 && statuses.at(streamed) == XSG_OK &&
-        statuses.at(completed) == XSG_OK && statuses.at(cancelled) == XSG_CANCELLED, "Wrong terminal results");
+    require(statuses.size() == 3 && statuses.at(streamed) == XSPEAK_OK &&
+        statuses.at(completed) == XSPEAK_OK && statuses.at(cancelled) == XSPEAK_CANCELLED, "Wrong terminal results");
     require(chunks.at(streamed) > 1 && chunks.at(completed) == 1 && !chunks.count(cancelled), "Wrong chunk counts");
     require(queue_ms.at(streamed) >= 0. && queue_ms.at(completed) > queue_ms.at(streamed) &&
         queue_ms.at(cancelled) >= 0., "Missing or invalid queue timings");
@@ -175,18 +175,18 @@ int main(int argc, char** argv) {
     std::string long_text;
     for (int i = 0; i < 16; ++i) long_text += "Hold short runway zero nine left. ";
     std::uint64_t interrupted = 0;
-    require(service.submit(10, long_text, options, XSG_STREAM, interrupted) == XSG_OK,
+    require(service.submit(10, long_text, options, XSPEAK_STREAM, interrupted) == XSPEAK_OK,
         "Long request not accepted");
     bool terminal = false, heard = false;
     const auto cancel_deadline = std::chrono::steady_clock::now() + 10s;
     while (!terminal && std::chrono::steady_clock::now() < cancel_deadline) {
         for (const auto& event : service.drain()) {
             require(event.id == interrupted && event.client == 10 && !terminal, "Unexpected interrupted event");
-            if (event.kind == XSG_AUDIO && !heard) {
+            if (event.kind == XSPEAK_AUDIO && !heard) {
                 heard = true;
-                require(service.cancel(10, interrupted) == XSG_OK, "Active cancellation failed");
-            } else if (event.kind == XSG_DONE) {
-                require(event.status == XSG_CANCELLED && event.queue_ms >= 0., "Active request did not cancel");
+                require(service.cancel(10, interrupted) == XSPEAK_OK, "Active cancellation failed");
+            } else if (event.kind == XSPEAK_DONE) {
+                require(event.status == XSPEAK_CANCELLED && event.queue_ms >= 0., "Active request did not cancel");
                 terminal = true;
             }
         }
@@ -196,39 +196,39 @@ int main(int argc, char** argv) {
     std::cout << "Two clients, queued and active cancellation, and PCM equivalence verified\n";
 
     const std::string tagged = "{speed:300}";
-    XsgRequest radio{};
-    radio.version = XSG_ABI_VERSION;
+    XSpeakRequest radio{};
+    radio.version = XSPEAK_ABI_VERSION;
     radio.struct_size = sizeof(radio);
-    radio.operation = XSG_SPEAK;
+    radio.operation = XSPEAK_SPEAK;
     radio.text = {tagged.data(), std::uint32_t(tagged.size())};
     radio.radio_profile = 99;
-    require(service.request(-1, radio, options) == XSG_BAD_REQUEST, "Invalid radio profile accepted");
+    require(service.request(-1, radio, options) == XSPEAK_BAD_REQUEST, "Invalid radio profile accepted");
 
     auto faa_default = options;
     faa_default["radio_profile"] = "faa";
     std::map<std::uint64_t, std::string> expected;
     auto submit_radio = [&](const Json& defaults, const char* prepared) {
-        require(service.request(-1, radio, defaults) == XSG_OK, "Radio request rejected");
+        require(service.request(-1, radio, defaults) == XSPEAK_OK, "Radio request rejected");
         expected.emplace(radio.request_id, prepared);
     };
-    radio.struct_size = offsetof(XsgRequest, radio_profile);
-    require(service.request(-1, radio, faa_default) == XSG_BAD_ABI, "Short radio request accepted");
+    radio.struct_size = offsetof(XSpeakRequest, radio_profile);
+    require(service.request(-1, radio, faa_default) == XSPEAK_BAD_ABI, "Short radio request accepted");
     radio.struct_size = sizeof(radio);
-    radio.radio_profile = XSG_DEFAULT_RADIO_PROFILE;
+    radio.radio_profile = XSPEAK_DEFAULT_RADIO_PROFILE;
     submit_radio(options, "tree hundred");
     submit_radio(faa_default, "tree zero zero");
-    radio.radio_profile = XSG_SERA;
+    radio.radio_profile = XSPEAK_SERA;
     submit_radio(faa_default, "tree hundred");
-    radio.radio_profile = XSG_FAA;
+    radio.radio_profile = XSPEAK_FAA;
     submit_radio(options, "tree zero zero");
 
-    const XsgAnnotation heading{0, 3, XSG_HEADING};
+    const XSpeakAnnotation heading{0, 3, XSPEAK_HEADING};
     radio.text = {"150", 3};
     radio.annotations = &heading;
     radio.annotation_count = 1;
     submit_radio(options, "heading one fife zero");
 
-    const XsgAnnotation letters{0, 3, XSG_SPELL};
+    const XSpeakAnnotation letters{0, 3, XSPEAK_SPELL};
     radio.text = {"ILS", 3};
     radio.annotations = &letters;
     submit_radio(options, "eye el ess");
@@ -241,8 +241,8 @@ int main(int argc, char** argv) {
             if (event.kind == prepared_event) {
                 require(event.detail == expected.at(event.id), "Wrong effective radio profile");
                 expected.erase(event.id);
-            } else if (event.kind == XSG_DONE) {
-                require(event.status == XSG_OK, "Radio synthesis failed");
+            } else if (event.kind == XSPEAK_DONE) {
+                require(event.status == XSPEAK_OK, "Radio synthesis failed");
                 ++radio_done;
             }
         }
@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
 
     const auto check_diagnostic = [&](const char* detail) {
         std::uint64_t id = 0;
-        require(service.submit(-1, "{unknown:1}", options, XSG_COMPLETE, id, true) == XSG_OK,
+        require(service.submit(-1, "{unknown:1}", options, XSPEAK_COMPLETE, id, true) == XSPEAK_OK,
             "Localized preview was not accepted");
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (std::chrono::steady_clock::now() < deadline) {
@@ -272,7 +272,7 @@ int main(int argc, char** argv) {
     check_diagnostic("Unknown aviation tag: unknown");
     const auto incidents = service.recent_incidents();
     require(incidents.size() >= 2 && incidents.front().source == IncidentSource::Pronunciation &&
-        incidents.front().status == XSG_ENGINE_ERROR, "Failed pronunciation is missing from diagnostics");
+        incidents.front().status == XSPEAK_ENGINE_ERROR, "Failed pronunciation is missing from diagnostics");
 
     const auto wait_model = [&](ModelState state, const char* failure) {
         const auto deadline = std::chrono::steady_clock::now() + 15s;
@@ -297,15 +297,15 @@ int main(int argc, char** argv) {
     const auto check_model_queue = [&](int count, bool cold) {
         for (int i = 0; i < count; ++i) {
             std::uint64_t id = 0;
-            require(service.submit(1, "The cabin is ready.", options, XSG_COMPLETE, id) == XSG_OK,
+            require(service.submit(1, "The cabin is ready.", options, XSPEAK_COMPLETE, id) == XSPEAK_OK,
                 "Synthesis was rejected during model lifetime test");
         }
         int done = 0;
         const auto deadline = std::chrono::steady_clock::now() + 30s;
         while (done < count && std::chrono::steady_clock::now() < deadline) {
             for (const auto& event : service.drain()) {
-                if (event.kind != XSG_DONE) continue;
-                require(event.status == XSG_OK && event.stats.at("cold") == (done == 0 && cold),
+                if (event.kind != XSPEAK_DONE) continue;
+                require(event.status == XSPEAK_OK && event.stats.at("cold") == (done == 0 && cold),
                     "Unexpected model residency across queued requests");
                 ++done;
             }
@@ -326,7 +326,7 @@ int main(int argc, char** argv) {
         service.engine_status().mode == EngineMode::Suspended &&
         service.model_status().state == ModelState::Unloaded, "Suspension kept the helper accessible or a model resident");
     std::uint64_t rejected = 0;
-    require(service.submit(1, "The cabin is ready.", options, XSG_COMPLETE, rejected) == XSG_UNAVAILABLE,
+    require(service.submit(1, "The cabin is ready.", options, XSPEAK_COMPLETE, rejected) == XSPEAK_UNAVAILABLE,
         "Synthesis woke a suspended helper");
     service.set_engine_threads(1);
     require(service.set_engine_mode(EngineMode::Enabled), "Suspended helper could not resume");
@@ -355,7 +355,7 @@ int main(int argc, char** argv) {
     Service disabled(fs::u8path(argv[1]), fs::u8path(argv[2]), {}, Service::default_idle_timeout,
                      Json::object(), EngineMode::Disabled);
     require(disabled.engine_status().mode == EngineMode::Disabled && !disabled.ready() &&
-        disabled.submit(1, "The cabin is ready.", options, XSG_COMPLETE, rejected) == XSG_UNAVAILABLE,
+        disabled.submit(1, "The cabin is ready.", options, XSPEAK_COMPLETE, rejected) == XSPEAK_UNAVAILABLE,
         "Disabled helper accepted synthesis at startup");
     std::this_thread::sleep_for(100ms);
     require(disabled.catalog_revision() == 0 && disabled.recent_incidents().empty(),

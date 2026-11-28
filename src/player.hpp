@@ -4,7 +4,7 @@
 #include <memory>
 #include <string>
 
-namespace xsg {
+namespace xspeak {
 class Player {
 public:
     Player();

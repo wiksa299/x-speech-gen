@@ -467,7 +467,7 @@ fn configure_threads(requested: Option<usize>) -> Result<usize> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--version" {
-        println!("xsg-engine {}", env!("CARGO_PKG_VERSION"));
+        println!("{} {}", env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
@@ -522,6 +522,9 @@ fn main() -> Result<()> {
         println!("{stats}");
         Ok(())
     } else {
-        bail!("Usage: xsg-engine [prepare LANGUAGE TEXT | check ROOT REQUEST.json OUTPUT.wav]")
+        bail!(
+            "Usage: {} [prepare LANGUAGE TEXT | check ROOT REQUEST.json OUTPUT.wav]",
+            env!("CARGO_BIN_NAME")
+        )
     }
 }
