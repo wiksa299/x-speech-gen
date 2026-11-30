@@ -578,8 +578,8 @@ dependencies = [
 
 [[package]]
 name = "ptts"
-version = "0.7.1"
-source = "git+https://github.com/gradium-ai/xn-ptts?rev=5f9522b3e245846d312caaeb460d3dcae5d1a991#5f9522b3e245846d312caaeb460d3dcae5d1a991"
+version = "0.8.0"
+source = "git+https://github.com/gradium-ai/xn-ptts?rev=ece09255bee59e877e42ee50884a38ece8867738#ece09255bee59e877e42ee50884a38ece8867738"
 dependencies = [
  "ebur128",
  "rand",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "xspeak-engine"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "anyhow",
  "hound",

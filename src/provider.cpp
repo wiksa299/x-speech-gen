@@ -221,11 +221,11 @@ std::optional<std::chrono::milliseconds> idle_timeout(UnloadPolicy policy, int m
 }
 
 struct GenerationDefaults {
-    float temperature = 0.3f;
-    std::uint64_t seed = 42;
-    float duration = 0.f;
-    int tokens = 50;
-    float gain = 0.f;
+    float temperature = synthesis_defaults::temperature;
+    std::uint64_t seed = synthesis_defaults::seed;
+    float duration = synthesis_defaults::duration;
+    int tokens = synthesis_defaults::tokens;
+    float gain = synthesis_defaults::gain;
 
     bool operator==(const GenerationDefaults& other) const {
         return temperature == other.temperature && seed == other.seed && duration == other.duration &&

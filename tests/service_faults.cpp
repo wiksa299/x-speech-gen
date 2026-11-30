@@ -507,12 +507,42 @@ void check_protocol(const fs::path& binary) {
         "An incompatible helper accepted a request");
 }
 
+Json public_catalog(EnginePool& pool, const Json& defaults = Json::object()) {
+    XSpeakRequest request{};
+    request.version = XSPEAK_ABI_VERSION;
+    request.struct_size = sizeof(request);
+    request.operation = XSPEAK_GET_CAPABILITIES;
+    require(pool.request(3, request, defaults) == XSPEAK_OUTPUT_LIMIT && request.result_bytes > 0,
+        "Capability size probe failed");
+    std::string bytes(request.result_bytes, '\0');
+    request.result = bytes.data();
+    request.result_capacity = request.result_bytes;
+    require(pool.request(3, request, defaults) == XSPEAK_OK, "Could not read capabilities through ABI v1");
+    return Json::parse(bytes.c_str());
+}
+
 void check_independent_routing(const fs::path& binary) {
     Fixture fixture(binary, "independent");
     std::ofstream(fixture.root / "continue") << "1";
     EnginePool pool(fixture.engine, fixture.root, fixture.prefs, Json::object(), EngineMode::Enabled, 2, 1);
     pool.set_model_policy({"phonon-40m-en", "q8", true, std::nullopt});
     wait_for([&] { return pool.ready(); }, "Primary fixture never started");
+
+    const Json defaults{{"radio_profile", "faa"}, {"language", "es"}, {"voice", "selected"},
+                        {"temperature", 0.5}, {"seed", 123u}, {"duration_delta", -0.25},
+                        {"max_tokens_per_chunk", 80}, {"gain_db", -6}};
+    const auto catalog = public_catalog(pool, defaults);
+    require(catalog.at("default_radio_profile") == "faa" && catalog.at("default_language") == "es" &&
+        catalog.at("default_voice") == "selected" && catalog.at("default_model_ready") == true,
+        "Capabilities did not report the current provider defaults");
+    require(catalog.at("synthesis_defaults") == Json{{"temperature", 0.5}, {"seed", 123u}, {"guidance", 1.0},
+        {"duration_delta", -0.25}, {"max_tokens_per_chunk", 80}, {"gain_db", -6}},
+        "Capabilities did not report all synthesis defaults");
+    require(public_catalog(pool, {{"radio_profile", "sera"}}).at("default_radio_profile") == "sera",
+        "Capabilities did not reflect a changed default radio profile");
+    pool.set_model_policy({"missing", "q8", true, std::nullopt});
+    require(public_catalog(pool).at("default_model_ready") == false, "A missing default model was advertised as ready");
+    pool.set_model_policy({"phonon-40m-en", "q8", true, std::nullopt});
 
     std::map<std::uint64_t, unsigned> terminals;
     const auto drain = [&] {
@@ -539,6 +569,8 @@ void check_independent_routing(const fs::path& binary) {
     status.operation = XSPEAK_GET_STATUS;
     require(pool.request(3, status, Json::object()) == XSPEAK_OK && status.ready,
         "A healthy secondary was not advertised while the primary was down");
+    require(public_catalog(pool).at("default_model_ready") == false,
+        "The one-synthesis fallback incorrectly advertised the default model");
     std::uint64_t fallback = 0, unavailable = 0;
     require(pool.submit(3, "New request for the auxiliary model.", options, XSPEAK_COMPLETE, fallback) == XSPEAK_OK &&
         pool.submit(4, "Requires primary.", Json::object(), XSPEAK_STREAM, unavailable) == XSPEAK_UNAVAILABLE,
@@ -572,6 +604,8 @@ void check_default_fallback(const fs::path& binary) {
     render("Warm up.", options, XSPEAK_OK);
     render("Fail.", Json::object(), XSPEAK_ENGINE_LOST);
     require(!pool.ready(), "Fixture did not keep the primary unavailable");
+    require(public_catalog(pool).at("default_model_ready") == true,
+        "Capabilities omitted the default model fallback on the secondary");
     render("Continue with the default model.", Json::object(), XSPEAK_OK);
     require(!pool.ready(), "Default fallback depended on recovering the primary");
 }

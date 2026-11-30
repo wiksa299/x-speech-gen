@@ -201,6 +201,24 @@ Json request_options(const XSpeakRequest& request, Json result) {
     return result;
 }
 
+void add_capability_defaults(Json& catalog, const Json& defaults) {
+    const auto option = [&](const char* name, Json fallback) {
+        const auto value = defaults.find(name);
+        return value == defaults.end() ? std::move(fallback) : *value;
+    };
+    catalog["default_radio_profile"] = option("radio_profile", "sera");
+    catalog["default_language"] = option("language", "en");
+    catalog["default_voice"] = option("voice", "default");
+    catalog["synthesis_defaults"] = {
+        {"temperature", option("temperature", synthesis_defaults::temperature)},
+        {"seed", option("seed", synthesis_defaults::seed)},
+        {"guidance", option("guidance", synthesis_defaults::guidance)},
+        {"duration_delta", option("duration_delta", synthesis_defaults::duration)},
+        {"max_tokens_per_chunk", option("max_tokens_per_chunk", synthesis_defaults::tokens)},
+        {"gain_db", option("gain_db", synthesis_defaults::gain)}
+    };
+}
+
 template<class Endpoint>
 std::uint32_t handle_request(Endpoint& service, int client, XSpeakRequest& request, const Json& defaults, bool ready) {
     if (request.version != XSPEAK_ABI_VERSION || request.struct_size < sizeof(XSpeakRequest)) return XSPEAK_BAD_ABI;
@@ -211,7 +229,9 @@ std::uint32_t handle_request(Endpoint& service, int client, XSpeakRequest& reque
         case XSPEAK_GET_STATUS: return XSPEAK_OK;
         case XSPEAK_GET_CAPABILITIES: {
             if (!request.ready) return XSPEAK_UNAVAILABLE;
-            const auto value = service.catalog().dump();
+            auto catalog = service.catalog();
+            add_capability_defaults(catalog, defaults);
+            const auto value = catalog.dump();
             request.result_bytes = std::uint32_t(value.size() + 1);
             if (!request.result || request.result_capacity < request.result_bytes) return XSPEAK_OUTPUT_LIMIT;
             std::memcpy(request.result, value.c_str(), request.result_bytes);
@@ -1107,26 +1127,31 @@ std::uint32_t EnginePool::request(int client, XSpeakRequest& request, const Json
     return handle_request(*this, client, request, defaults, request_ready);
 }
 
+EnginePool::Route EnginePool::route(const Json& options, bool preview) const {
+    const bool alternate = options.at("model") != impl_->policy.default_model;
+    std::uint64_t epoch;
+    auto status = primary_.validate_options(options, &epoch);
+    const bool fallback = status == XSPEAK_UNAVAILABLE;
+    if (fallback && (!secondary_available(primary_.engine_status()) || (!alternate && (impl_->limit != 2 || preview))))
+        return {XSPEAK_UNAVAILABLE, false, epoch};
+    if (alternate && !impl_->policy.allow_secondary) return {XSPEAK_MODEL_UNAVAILABLE, false, epoch};
+    if (fallback) status = impl_->secondary->validate_options(options);
+    return {status, fallback, epoch};
+}
+
 std::uint32_t EnginePool::submit(int client, std::string text, Json options, std::uint32_t delivery,
                                  std::uint64_t& id, bool preview) {
     if (!valid_text(text)) return XSPEAK_BAD_REQUEST;
     const auto model = options.value("model", impl_->policy.default_model);
-    const bool alternate = model != impl_->policy.default_model;
     options["model"] = model;
     options["weight_format"] = impl_->policy.weight_format;
-    std::uint64_t epoch;
-    auto status = primary_.validate_options(options, &epoch);
-    account_primary_failure(epoch);
-    const bool fallback = status == XSPEAK_UNAVAILABLE;
-    if (fallback && (!secondary_available(primary_.engine_status()) || (!alternate && (impl_->limit != 2 || preview))))
-        return XSPEAK_UNAVAILABLE;
-    if (alternate && !impl_->policy.allow_secondary) return XSPEAK_MODEL_UNAVAILABLE;
-    if (fallback) status = impl_->secondary->validate_options(options);
-    if (status != XSPEAK_OK) return status;
+    const auto destination = route(options, preview);
+    account_primary_failure(destination.primary_epoch);
+    if (destination.status != XSPEAK_OK) return destination.status;
     if (impl_->queue.size() >= 8 || impl_->events.size() >= max_events) return XSPEAK_BUSY;
     auto job = encode_synthesis(client, impl_->next_id, std::move(text), std::move(options), delivery, preview);
     if (job.frame.empty()) return XSPEAK_BAD_REQUEST;
-    job.secondary_only = fallback;
+    job.secondary_only = destination.secondary_only;
     id = impl_->next_id++;
     impl_->queue.push_back(std::move(job));
     return XSPEAK_OK;
@@ -1287,6 +1312,8 @@ Json EnginePool::catalog() const {
     catalog["allow_secondary_model"] = impl_->policy.allow_secondary;
     catalog["default_model"] = impl_->policy.default_model;
     catalog["weight_format"] = impl_->policy.weight_format;
+    catalog["default_model_ready"] =
+        route({{"model", impl_->policy.default_model}, {"weight_format", impl_->policy.weight_format}}).status == XSPEAK_OK;
     return catalog;
 }
 

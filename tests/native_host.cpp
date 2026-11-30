@@ -481,6 +481,12 @@ int main(int argc, char** argv) {
     require(request(3, sequence).status == XSPEAK_OK && catalog.find("phonon-40m-en") != std::string::npos &&
         catalog.find("\"allow_secondary_model\":true") != std::string::npos &&
         catalog.find("\"weight_format\":\"q8\"") != std::string::npos, "Capability content or saved model settings");
+    require(catalog.find("\"default_radio_profile\":\"faa\"") != std::string::npos &&
+        catalog.find("\"default_language\":\"en\"") != std::string::npos &&
+        catalog.find("\"default_voice\":\"default\"") != std::string::npos &&
+        catalog.find("\"default_model_ready\":true") != std::string::npos &&
+        catalog.find("\"synthesis_defaults\":{") != std::string::npos &&
+        catalog.find("\"gain_db\":-6.0") != std::string::npos, "Provider did not report its effective settings");
     show(1);
     show(1);
     show(2);

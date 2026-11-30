@@ -76,6 +76,12 @@ inline constexpr SynthesisRange<float> duration{-.5f, .5f}, gain{-24.f, 12.f};
 inline constexpr SynthesisRange<int> tokens{1, 200};
 }
 
+namespace synthesis_defaults {
+inline constexpr float temperature = 0.3f, guidance = 1.f, duration = 0.f, gain = 0.f;
+inline constexpr std::uint64_t seed = 42;
+inline constexpr int tokens = 50;
+}
+
 struct SynthesisTimeouts {
     int first_audio_seconds = 6;
     int audio_gap_seconds = 3;
@@ -187,6 +193,13 @@ private:
     struct Impl;
     Service primary_;
     std::unique_ptr<Impl> impl_;
+    struct Route {
+        std::uint32_t status;
+        bool secondary_only;
+        std::uint64_t primary_epoch;
+    };
+
+    Route route(const Json& options, bool preview = false) const;
     bool secondary_available(const EngineStatus& primary) const;
     void account_primary_failure(std::uint64_t epoch);
     void dispatch();

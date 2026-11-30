@@ -1,5 +1,5 @@
 Phonon runtime and models by Gradium.
-Runtime v0.7.1: https://github.com/gradium-ai/xn-ptts/tree/v0.7.1
+Runtime v0.8.0: https://github.com/gradium-ai/xn-ptts/tree/v0.8.0
 Runtime license: MIT OR Apache-2.0.
 
 Phonon 31M English model, tokenizer and original voice: Apache-2.0.
