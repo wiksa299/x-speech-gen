@@ -15,6 +15,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::{BufRead, BufReader},
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
@@ -22,6 +23,27 @@ use std::{
 
 const RATE: u32 = 24_000;
 const MAX_SAMPLES: usize = RATE as usize * 60;
+const TEMPERATURE: RangeInclusive<f32> = 0.0..=2.0;
+const GUIDANCE: RangeInclusive<f32> = 1.0..=5.0;
+const DURATION_DELTA: RangeInclusive<f32> = -0.5..=0.5;
+const MAX_TOKENS_PER_CHUNK: RangeInclusive<usize> = 1..=200;
+const GAIN_DB: RangeInclusive<f32> = -24.0..=12.0;
+
+fn range_bounds<T: Copy>(range: RangeInclusive<T>) -> [T; 2] {
+    [*range.start(), *range.end()]
+}
+
+#[derive(Debug)]
+struct AudioLimit;
+
+impl std::fmt::Display for AudioLimit {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}", locale::message("error.audio_limit"))
+    }
+}
+
+impl std::error::Error for AudioLimit {}
+
 const MODELS: [(&str, &[&str]); 3] = [
     ("phonon-31m-en", &["en"]),
     ("phonon-40m-en", &["en"]),
@@ -53,6 +75,7 @@ struct Options {
     duration_delta: Option<f32>,
     max_tokens_per_chunk: Option<usize>,
     gain_db: Option<f32>,
+    weight_format: Option<WeightFormat>,
     #[serde(default)]
     lexicon: Vec<Rule>,
     #[serde(default)]
@@ -76,23 +99,23 @@ impl Options {
         let max_tokens = self.max_tokens_per_chunk.unwrap_or(50);
         let gain_db = self.gain_db.unwrap_or(0.0);
         ensure!(
-            (0.0..=2.0).contains(&temperature),
+            TEMPERATURE.contains(&temperature),
             crate::locale::message("error.temperature")
         );
         ensure!(
-            (1.0..=5.0).contains(&guidance),
+            GUIDANCE.contains(&guidance),
             crate::locale::message("error.guidance")
         );
         ensure!(
-            (-0.5..=0.5).contains(&duration_delta),
+            DURATION_DELTA.contains(&duration_delta),
             crate::locale::message("error.duration")
         );
         ensure!(
-            (1..=200).contains(&max_tokens),
+            MAX_TOKENS_PER_CHUNK.contains(&max_tokens),
             crate::locale::message("error.tokens")
         );
         ensure!(
-            (-24.0..=12.0).contains(&gain_db),
+            GAIN_DB.contains(&gain_db),
             crate::locale::message("error.gain")
         );
         Ok(Settings {
@@ -112,11 +135,38 @@ struct Model {
     languages: &'static [&'static str],
     available: bool,
     format: &'static str,
+    formats: Vec<WeightFormat>,
     guidance: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WeightFormat {
+    Q8,
+    Safetensors,
+}
+
+impl WeightFormat {
+    fn filename(self) -> &'static str {
+        match self {
+            Self::Q8 => "model.q8.gguf",
+            Self::Safetensors => "model.safetensors",
+        }
+    }
+}
+
+impl Model {
+    fn weight_format(&self, requested: Option<WeightFormat>) -> Result<WeightFormat> {
+        requested
+            .or_else(|| self.formats.first().copied())
+            .filter(|format| self.formats.contains(format))
+            .with_context(|| crate::locale::message("error.model"))
+    }
 }
 
 struct Loaded {
     model: String,
+    format: WeightFormat,
     voices: [Option<String>; 2],
     next_voice: usize,
     duration_delta: f32,
@@ -188,9 +238,13 @@ impl Engine {
             .iter()
             .map(|&(id, languages)| {
                 let path = root.join("models").join(id);
-                let format = if path.join("model.q8.gguf").is_file() {
+                let formats: Vec<_> = [WeightFormat::Q8, WeightFormat::Safetensors]
+                    .into_iter()
+                    .filter(|format| path.join(format.filename()).is_file())
+                    .collect();
+                let format = if formats.contains(&WeightFormat::Q8) {
                     "q8"
-                } else if path.join("model.safetensors").is_file() {
+                } else if formats.contains(&WeightFormat::Safetensors) {
                     "safetensors"
                 } else {
                     ""
@@ -204,6 +258,7 @@ impl Engine {
                     id,
                     languages,
                     format,
+                    formats,
                     guidance,
                     available: !format.is_empty()
                         && path.join("config.json").is_file()
@@ -224,8 +279,9 @@ impl Engine {
         json!({"models":self.models,"voices":self.voices,
             "radio_profiles":["sera","faa"],
             "aviation_tags":2,
-            "limits":{"temperature":[0.0,2.0],"guidance":[1.0,5.0],"duration_delta":[-0.5,0.5],
-                      "max_tokens_per_chunk":[1,200],"gain_db":[-24.0,12.0]}})
+            "limits":{"temperature":range_bounds(TEMPERATURE),"guidance":range_bounds(GUIDANCE),
+                      "duration_delta":range_bounds(DURATION_DELTA),"gain_db":range_bounds(GAIN_DB),
+                      "max_tokens_per_chunk":range_bounds(MAX_TOKENS_PER_CHUNK)}})
     }
 
     fn resolve<'a>(&'a self, options: &'a Options) -> Result<(&'a Model, Lang, &'a str, PathBuf)> {
@@ -307,7 +363,11 @@ impl Engine {
 
     fn preload(&mut self, options: &Options) -> Result<()> {
         let (model, _, voice, path) = self.resolve(options)?;
-        let (id, format, voice) = (model.id, model.format, voice.to_owned());
+        let (id, format, voice) = (
+            model.id,
+            model.weight_format(options.weight_format)?,
+            voice.to_owned(),
+        );
         self.load_voice(id, format, &voice, &path)?;
         Ok(())
     }
@@ -315,23 +375,25 @@ impl Engine {
     fn load_voice(
         &mut self,
         id: &str,
-        format: &str,
+        format: WeightFormat,
         voice: &str,
         voice_path: &Path,
     ) -> Result<(bool, usize)> {
-        let cold = self.loaded.as_ref().is_none_or(|loaded| loaded.model != id);
+        let cold = self
+            .loaded
+            .as_ref()
+            .is_none_or(|loaded| loaded.model != id || loaded.format != format);
         if cold {
             self.loaded = None;
-            let quant = if format == "q8" {
-                Quant::Q80
-            } else {
-                Quant::F32
+            let quant = match format {
+                WeightFormat::Q8 => Quant::Q80,
+                WeightFormat::Safetensors => Quant::F32,
             };
             let checkpoint = Checkpoint::resolve(
                 self.root.join("models").join(id),
                 ResolveOptions {
                     quant,
-                    weights: None,
+                    weights: Some(format.filename()),
                 },
             )?;
             let synth = checkpoint
@@ -344,6 +406,7 @@ impl Engine {
             );
             self.loaded = Some(Loaded {
                 model: id.to_owned(),
+                format,
                 voices: [None, None],
                 next_voice: 0,
                 duration_delta: 0.0,
@@ -383,7 +446,11 @@ impl Engine {
             settings.guidance == 1.0 || model.guidance,
             crate::locale::message("error.no_guidance")
         );
-        let (id, format, voice) = (model.id, model.format, voice.to_owned());
+        let (id, format, voice) = (
+            model.id,
+            model.weight_format(options.weight_format)?,
+            voice.to_owned(),
+        );
         let prepared = prepare(
             text,
             lang,
@@ -426,10 +493,9 @@ impl Engine {
                 if chunk.is_empty() {
                     continue;
                 }
-                ensure!(
-                    offset + chunk.len() <= MAX_SAMPLES,
-                    crate::locale::message("error.audio_limit")
-                );
+                if offset + chunk.len() > MAX_SAMPLES {
+                    return Err(AudioLimit.into());
+                }
                 ensure!(
                     chunk.iter().all(|sample| sample.is_finite()),
                     crate::locale::message("error.nonfinite")
@@ -449,7 +515,7 @@ impl Engine {
         }
         ensure!(offset > 0, crate::locale::message("error.empty_audio"));
         Ok(
-            json!({"model":id,"voice":voice,"language":lang.as_str(),"samples":offset,
+            json!({"model":id,"voice":voice,"language":lang.as_str(),"weight_format":format,"samples":offset,
             "cold":cold,"setup_ms":setup_ms,"first_ms":first_ms,"total_ms":began.elapsed().as_secs_f64()*1000.0}),
         )
     }
@@ -468,6 +534,11 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--version" {
         println!("{} {}", env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    if args.len() == 1 && args[0] == "--build-id" {
+        println!(concat!("XSPEAK_BUILD_ID:", env!("XSPEAK_BUILD_ID"), ":end"));
         return Ok(());
     }
 

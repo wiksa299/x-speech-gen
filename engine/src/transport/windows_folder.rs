@@ -12,7 +12,7 @@ use windows_sys::Win32::{
 };
 
 pub(super) fn browse() -> Result<Option<PathBuf>> {
-    // The engine thread owns the apartment and the modal picker for its entire lifetime.
+    // The picker process owns the apartment until the modal dialog returns.
     let status = unsafe {
         CoInitializeEx(
             null(),

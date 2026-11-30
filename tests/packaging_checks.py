@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from io import BytesIO
+import json
 from pathlib import Path
 import struct
 import sys
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging"))
 import assets
-from release import matches_target
+from release import matches_target, verify_build
 
 
 class PackagingChecks(TestCase):
@@ -48,6 +49,32 @@ class PackagingChecks(TestCase):
             for contents, expected in cases:
                 binary.write_bytes(contents)
                 self.assertEqual({target for target in targets if matches_target(binary, target)}, expected)
+
+    def test_build_matches_staged_binaries_and_uses_current_helper(self):
+        binaries = ["provider.xpl", "diagnostic.xpl", "xspeak-engine"]
+        build_id = "1" * 64
+
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            (root / binaries[0]).write_bytes(b"provider binary")
+            (root / binaries[1]).write_bytes(b"diagnostic binary")
+            helper = root / binaries[2]
+            helper.write_bytes(f"XSPEAK_BUILD_ID:{build_id}:end".encode("ascii"))
+
+            def write_manifest():
+                digests = {role: sha256((root / filename).read_bytes()).hexdigest()
+                           for role, filename in zip(("provider", "diagnostic", "engine"), binaries)}
+                (root / "build-manifest.json").write_text(json.dumps({"build_id": build_id, "sha256": digests}),
+                                                          encoding="utf-8")
+
+            write_manifest()
+            verify_build(root, binaries)
+            helper.write_bytes(f"XSPEAK_BUILD_ID:{'2' * 64}:end".encode("ascii"))
+            with self.assertRaisesRegex(ValueError, "differs from the CMake install"):
+                verify_build(root, binaries)
+            write_manifest()
+            with self.assertRaisesRegex(ValueError, "built from different sources"):
+                verify_build(root, binaries)
 
     def test_concurrent_downloads_of_one_asset(self):
         data = b"synthetic model contents"

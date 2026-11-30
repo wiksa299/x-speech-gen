@@ -6,8 +6,7 @@ use std::{
 };
 
 const FRAME_LIMIT: usize = 128 * 1024;
-const PROTOCOL_VERSION: u32 = 2;
-const PROFILE_LIMIT: u64 = 16 * 1024;
+const PROTOCOL_VERSION: u32 = 1;
 
 #[cfg(windows)]
 mod windows_folder;
@@ -18,8 +17,6 @@ enum ModelsAction {
     Apply,
     Default,
     Rescan,
-    #[cfg(windows)]
-    Browse,
 }
 
 #[derive(Deserialize)]
@@ -32,10 +29,14 @@ pub struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Command {
+    PickFolder {
+        protocol: u32,
+        #[serde(default)]
+        ui_strings: HashMap<String, String>,
+    },
     Init {
         root: PathBuf,
         protocol: u32,
-        preferences: Option<PathBuf>,
         active_root: Option<PathBuf>,
         threads: Option<usize>,
         #[serde(default)]
@@ -54,9 +55,6 @@ enum Command {
     Cancel {
         id: u64,
     },
-    Profile {
-        profile: Value,
-    },
     Preload {
         options: Options,
     },
@@ -66,6 +64,9 @@ enum Command {
     Models {
         action: ModelsAction,
         root: Option<PathBuf>,
+    },
+    FinishModels {
+        activate: bool,
     },
     Shutdown,
 }
@@ -94,6 +95,25 @@ fn message(out: &mut impl Write, json: Value) -> Result<()> {
     write_frame(out, b'J', &serde_json::to_vec(&json)?)
 }
 
+fn ready_reply(engine: &Engine, threads: usize, folder_error: &str) -> Value {
+    json!({"type":"ready","protocol":PROTOCOL_VERSION,"catalog":engine.capabilities(),
+        "engine_version":env!("CARGO_PKG_VERSION"),"phonon_version":env!("XSPEAK_PHONON_VERSION"),"threads":threads,
+        "model_root":engine.root,"model_root_error":folder_error})
+}
+
+fn models_reply(engine: &Engine) -> Value {
+    json!({"type":"models","catalog":engine.capabilities(),
+        "model_root":engine.root,"model_root_error":""})
+}
+
+fn check_catalog_frame(reply: &Value) -> Result<()> {
+    ensure!(
+        serde_json::to_vec(reply)?.len() < FRAME_LIMIT,
+        locale::message("error.catalog_large")
+    );
+    Ok(())
+}
+
 pub fn serve() -> Result<()> {
     let (send, commands) = mpsc::sync_channel(16);
     let cancelled = Arc::new(AtomicU64::new(0));
@@ -114,29 +134,42 @@ pub fn serve() -> Result<()> {
         control.store(u64::MAX, Ordering::Release);
     });
     let mut output = std::io::stdout().lock();
+    let first = commands.recv()?;
+    if let Command::PickFolder {
+        protocol: PROTOCOL_VERSION,
+        ui_strings,
+    } = first
+    {
+        locale::set_catalog(ui_strings);
+        #[cfg(windows)]
+        let result = windows_folder::browse();
+        #[cfg(not(windows))]
+        let result: Result<Option<PathBuf>> = Err(locale::message("error.picker").into());
+        let reply = match result {
+            Ok(path) => json!({"type":"folder_pick","path":path}),
+            Err(error) => json!({"type":"folder_pick","detail":locale::detail(&error)}),
+        };
+        return message(&mut output, reply);
+    }
     let Command::Init {
         root,
         protocol: PROTOCOL_VERSION,
-        preferences,
         active_root,
         threads,
         ui_strings,
-    } = commands.recv()?
+    } = first
     else {
         bail!("Expected protocol {PROTOCOL_VERSION} initialization");
     };
     locale::set_catalog(ui_strings);
     let threads = crate::configure_threads(threads)?;
-    let mut profile = preferences
-        .as_deref()
-        .and_then(read_profile)
-        .unwrap_or_else(|| json!({}));
-    if let Some(path) = active_root {
-        profile["model_root"] = json!(path);
-    }
     let mut errors = Vec::new();
-    let custom = profile["model_root"].as_str().and_then(|path| {
-        open_custom_root(PathBuf::from(path))
+    let custom = active_root.and_then(|path| {
+        open_custom_root(path)
+            .and_then(|candidate| {
+                check_catalog_frame(&ready_reply(&candidate, threads, ""))?;
+                Ok(candidate)
+            })
             .map_err(|e| errors.push(locale::detail(&e)))
             .ok()
     });
@@ -160,13 +193,19 @@ pub fn serve() -> Result<()> {
             }
         })
     });
-    let mut folder_error = errors.join(". ");
-    message(
-        &mut output,
-        json!({"type":"ready","protocol":PROTOCOL_VERSION,"catalog":engine.capabilities(),
-            "engine_version":env!("CARGO_PKG_VERSION"),"phonon_version":env!("XSPEAK_PHONON_VERSION"),"threads":threads,
-            "profile":profile,"model_root":engine.root,"model_root_error":folder_error}),
-    )?;
+    let folder_error = errors.join(". ");
+    let mut reply = ready_reply(&engine, threads, &folder_error);
+    if check_catalog_frame(&reply).is_err() {
+        engine.models.clear();
+        engine.voices.clear();
+        reply = ready_reply(
+            &engine,
+            threads,
+            &locale::message("error.catalog_large").to_string(),
+        );
+    }
+    message(&mut output, reply)?;
+    let mut candidate = None;
     while let Ok(command) = commands.recv() {
         match command {
             Command::Preload { options } => {
@@ -212,6 +251,9 @@ pub fn serve() -> Result<()> {
                 let mut terminal = match result {
                     Ok(stats) => json!({"type":"done","id":id,"status":"ok","stats":stats}),
                     Err(_) if stopped() => json!({"type":"done","id":id,"status":"cancelled"}),
+                    Err(error) if error.is::<AudioLimit>() => {
+                        json!({"type":"done","id":id,"status":"output_limit","detail":error.to_string()})
+                    }
                     Err(error) => {
                         json!({"type":"done","id":id,"status":"engine_error","detail":locale::detail(&error)})
                     }
@@ -237,77 +279,41 @@ pub fn serve() -> Result<()> {
                 };
                 message(&mut output, reply)?;
             }
-            Command::Profile {
-                profile: mut updated,
-            } => {
-                if let Some(saved) = profile.get("model_root") {
-                    updated["model_root"] = saved.clone();
-                }
-                match persist(preferences.as_deref(), &updated)
-                    .with_context(|| locale::message("error.preferences"))
-                {
-                    Ok(()) => {
-                        profile = updated;
-                        message(&mut output, json!({"type":"profile","profile":profile}))?;
-                    }
-                    Err(error) => message(
-                        &mut output,
-                        json!({"type":"preferences_error","detail":locale::detail(&error)}),
-                    )?,
-                }
-            }
             Command::Models {
                 action,
                 root: requested,
             } => {
-                let result = (|| -> Result<Option<Engine>> {
-                    if matches!(action, ModelsAction::Rescan) {
-                        return Engine::open(engine.root.clone()).map(Some);
-                    }
-                    let path = match action {
-                        ModelsAction::Default => None,
-                        ModelsAction::Apply => Some(
-                            requested
-                                .with_context(|| crate::locale::message("error.folder_enter"))?,
-                        ),
-                        ModelsAction::Rescan => unreachable!(),
-                        #[cfg(windows)]
-                        ModelsAction::Browse => match windows_folder::browse()? {
-                            Some(path) => Some(path),
-                            None => return Ok(None),
-                        },
+                ensure!(candidate.is_none(), "A folder change is already pending");
+                let result = (|| -> Result<(Engine, Value)> {
+                    let next = match action {
+                        ModelsAction::Default => Engine::open(root.clone())?,
+                        ModelsAction::Rescan => Engine::open(engine.root.clone())?,
+                        ModelsAction::Apply => open_custom_root(
+                            requested.with_context(|| locale::message("error.folder_enter"))?,
+                        )?,
                     };
-                    let candidate = match &path {
-                        Some(path) => open_custom_root(path.clone())?,
-                        None => Engine::open(root.clone())?,
-                    };
-                    let mut updated = profile.clone();
-                    if let Some(path) = path {
-                        updated["model_root"] = json!(path);
-                    } else if let Some(object) = updated.as_object_mut() {
-                        object.remove("model_root");
-                    }
-                    persist(preferences.as_deref(), &updated)
-                        .with_context(|| locale::message("error.preferences"))?;
-                    profile = updated;
-                    Ok(Some(candidate))
+                    check_catalog_frame(&ready_reply(&next, threads, ""))?;
+                    let reply = models_reply(&next);
+                    check_catalog_frame(&reply)?;
+                    Ok((next, reply))
                 })();
                 match result {
-                    Ok(Some(next)) => {
-                        engine = next;
-                        folder_error.clear();
-                        message(
-                            &mut output,
-                            json!({"type":"models","catalog":engine.capabilities(),
-                            "model_root":engine.root,"model_root_error":folder_error}),
-                        )?;
+                    Ok((next, reply)) => {
+                        candidate = Some(next);
+                        message(&mut output, reply)?;
                     }
-                    Ok(None) => message(&mut output, json!({"type":"models","cancelled":true}))?,
                     Err(error) => message(
                         &mut output,
                         json!({"type":"models","detail":locale::detail(&error)}),
                     )?,
                 }
+            }
+            Command::FinishModels { activate } => {
+                let next = candidate.take().context("No validated folder to finish")?;
+                if activate {
+                    engine = next;
+                }
+                message(&mut output, json!({"type":"models_finished"}))?;
             }
             _ => bail!("Unexpected command"),
         }
@@ -336,44 +342,4 @@ fn open_custom_root(path: PathBuf) -> Result<Engine> {
         )
     );
     Ok(engine)
-}
-
-fn read_profile(path: &Path) -> Option<Value> {
-    if path.metadata().ok()?.len() > PROFILE_LIMIT {
-        return None;
-    }
-    let value: Value = serde_json::from_reader(fs::File::open(path).ok()?).ok()?;
-    let mut options = value.clone();
-    let generation = options.as_object_mut()?;
-    // Provider settings are saved alongside the synthesis defaults.
-    for key in [
-        "model_root",
-        "model_load",
-        "model_unload",
-        "model_idle_minutes",
-    ] {
-        generation.remove(key);
-    }
-    serde_json::from_value::<Options>(options)
-        .ok()
-        .map(|_| value)
-}
-
-fn persist(path: Option<&Path>, profile: &Value) -> Result<()> {
-    let Some(path) = path else { return Ok(()) };
-    let serialized = serde_json::to_vec_pretty(profile)?;
-    ensure!(
-        serialized.len() as u64 <= PROFILE_LIMIT,
-        crate::locale::message("error.profile_size")
-    );
-    let temporary = path.with_extension(format!("{}.part", std::process::id()));
-    let saved = (|| {
-        fs::write(&temporary, serialized)?;
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if saved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    saved
 }

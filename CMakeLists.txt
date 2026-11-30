@@ -23,12 +23,27 @@ FetchContent_Declare(json URL https://codeload.github.com/nlohmann/json/tar.gz/5
         URL_HASH SHA256=67f4cdd9ca930c9c1e130af4a437c7fc98fab77a2846fc2d2a14b4943831f8ef SOURCE_SUBDIR xspeak-header-only)
 FetchContent_MakeAvailable(json)
 
-add_library(xspeak-service STATIC src/process.cpp src/service.cpp)
+add_library(xspeak-service STATIC src/process.cpp src/service.cpp src/preference_writer.cpp src/folder_picker.cpp)
 target_include_directories(xspeak-service PUBLIC include src "${json_SOURCE_DIR}/include")
 target_link_libraries(xspeak-service PUBLIC Threads::Threads)
 if(WIN32)
     target_compile_definitions(xspeak-service PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
+
+# Include both sides of the private protocol in the release fingerprint.
+file(GLOB_RECURSE xspeak_sources CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+    "src/*.cpp" "src/*.hpp" "src/*.h" "include/*.h" "engine/src/*.rs")
+list(APPEND xspeak_sources CMakeLists.txt Cargo.toml Cargo.lock build.rs)
+list(SORT xspeak_sources)
+foreach(source IN LISTS xspeak_sources)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
+    file(READ "${source}" contents)
+    string(REPLACE "\r\n" "\n" contents "${contents}")
+    string(SHA256 digest "${contents}")
+    string(APPEND xspeak_source_hashes "${source}:${digest}\n")
+endforeach()
+string(SHA256 XSPEAK_BUILD_ID "${xspeak_source_hashes}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/build-id.txt" "${XSPEAK_BUILD_ID}\n")
 
 set(engine_name "xspeak-engine${CMAKE_EXECUTABLE_SUFFIX}")
 if(XSPEAK_ENGINE_PATH)
@@ -43,7 +58,7 @@ elseif(XSPEAK_BUILD_ENGINE)
     endif()
     set(engine "${CMAKE_CURRENT_BINARY_DIR}/cargo/${cargo_target_path}release/${engine_name}")
     add_custom_target(xspeak-engine ALL
-        COMMAND "${CMAKE_COMMAND}" -E env "MACOSX_DEPLOYMENT_TARGET=15.0"
+        COMMAND "${CMAKE_COMMAND}" -E env "MACOSX_DEPLOYMENT_TARGET=15.0" "XSPEAK_BUILD_ID=${XSPEAK_BUILD_ID}"
             "${XSPEAK_CARGO}" build --locked --release --target-dir "${CMAKE_CURRENT_BINARY_DIR}/cargo" ${cargo_target_arg}
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         BYPRODUCTS "${engine}"
@@ -106,6 +121,18 @@ if(XSPEAK_BUILD_PLUGINS)
     target_link_libraries(xspeak-provider PRIVATE xspeak-service)
     install(TARGETS xspeak-provider LIBRARY DESTINATION X-Speech-Speak/64 RUNTIME DESTINATION X-Speech-Speak/64)
     install(TARGETS xspeak-diagnostic LIBRARY DESTINATION X-Speech-Speak-Diagnostic/64 RUNTIME DESTINATION X-Speech-Speak-Diagnostic/64)
+    if(engine)
+        set(xspeak_install_manifest [=[
+            set(stage "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+            file(SHA256 "${stage}/X-Speech-Speak/64/@plugin_name@.xpl" provider)
+            file(SHA256 "${stage}/X-Speech-Speak-Diagnostic/64/@plugin_name@.xpl" diagnostic)
+            file(SHA256 "${stage}/X-Speech-Speak/bin/@engine_name@" engine)
+            file(WRITE "${stage}/build-manifest.json"
+                "{\"build_id\":\"@XSPEAK_BUILD_ID@\",\"sha256\":{\"provider\":\"${provider}\",\"diagnostic\":\"${diagnostic}\",\"engine\":\"${engine}\"}}\n")
+        ]=])
+        string(CONFIGURE "${xspeak_install_manifest}" xspeak_install_manifest @ONLY)
+        install(CODE "${xspeak_install_manifest}")
+    endif()
     install(DIRECTORY locales DESTINATION X-Speech-Speak FILES_MATCHING PATTERN "*.json")
     install(FILES assets/NotoSans-Regular.ttf DESTINATION X-Speech-Speak)
     install(FILES assets/NotoSans-OFL.txt DESTINATION licenses)
@@ -122,6 +149,9 @@ if(BUILD_TESTING AND engine)
     add_test(NAME packaging-checks COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/packaging_checks.py")
     add_test(NAME engine-preparation COMMAND "${engine}" prepare en "runway {runway:09L}, flight level {flight_level:100}")
     set_tests_properties(engine-preparation PROPERTIES PASS_REGULAR_EXPRESSION "runway zero niner left, flight level one hundred")
+    add_executable(xspeak-playback-buffer-test tests/playback_buffer.cpp)
+    target_include_directories(xspeak-playback-buffer-test PRIVATE src include)
+    add_test(NAME playback-buffer COMMAND xspeak-playback-buffer-test)
     add_executable(xspeak-service-faults tests/service_faults.cpp)
     target_link_libraries(xspeak-service-faults PRIVATE xspeak-service)
     add_test(NAME service-faults COMMAND xspeak-service-faults --test)

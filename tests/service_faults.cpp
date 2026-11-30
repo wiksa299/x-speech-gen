@@ -1,9 +1,13 @@
 #include "service.hpp"
+#include "folder_picker.hpp"
+#include "preference_writer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <map>
 #include <stdexcept>
@@ -57,7 +61,13 @@ void helper(const fs::path& root) {
     const std::string mode = read_json(root / "mode.json").at("mode");
     const bool first = !fs::exists(root / "launched");
     std::ofstream(root / "launched", std::ios::app) << "1";
-    bool spoken = false;
+    std::string active_root, candidate_root;
+    const auto model = [](const char* id) {
+        return Json{{"id", id}, {"available", true}, {"format", "q8"}, {"languages", Json::array({"en"})}};
+    };
+    const Json catalog{{"models", Json::array({model("phonon-31m-en"), model("phonon-40m-en")})},
+                       {"voices", Json::array()}};
+    bool spoken = false, primary = false;
     std::array<unsigned char, 4> header{};
     while (std::cin.read(reinterpret_cast<char*>(header.data()), header.size())) {
         std::size_t length = 0;
@@ -67,31 +77,81 @@ void helper(const fs::path& root) {
         require(bool(std::cin.read(frame.data(), length)), "Incomplete command frame");
         const auto message = Json::parse(frame.begin() + 1, frame.end());
         const std::string type = message.at("type");
+        if (type == "pick_folder") {
+            require(message.at("protocol") == 1, "Folder picker used the wrong protocol");
+            std::ofstream(root / "picker-open") << "1";
+            wait_for([&] { return fs::exists(root / "picker-release"); }, "Folder picker was not released");
+            reply({{"type", "folder_pick"}, {"path", (root / "new-models").u8string()}});
+            return;
+        }
         if (type == "init") {
-            reply({{"type", "ready"}, {"protocol", 2}, {"profile", read_json(root / "preferences.json")},
-                   {"catalog", {{"models", Json::array({{{"id", "phonon-31m-en"}, {"available", true},
-                                                         {"languages", Json::array({"en"})}}})},
-                                {"voices", Json::array()}}}});
+            require(!message.contains("preferences"), "Helper was given a preferences file");
+            primary = !message.contains("active_root");
+            active_root = message.value("active_root", message.at("root").get<std::string>());
+            if (mode == "independent" && primary && fs::exists(root / "primary-stopped"))
+                wait_for([&] { return fs::exists(root / "recover-primary"); }, "Primary left offline for the test", 18s);
+            reply({{"type", "ready"}, {"protocol", mode == "old-protocol" ? 4 : 1},
+                   {"model_root", active_root}, {"catalog", catalog}});
+            if (mode == "write-closed" && first) {
+                std::fclose(stdin);
+                std::ofstream(root / "input-closed") << "1";
+                std::this_thread::sleep_for(6s);
+                return;
+            }
         } else if (type == "shutdown") {
+            return;
+        } else if (type == "cancel" && mode == "cancel-eof" && first) {
             return;
         } else if (type == "cancel" && mode == "stalled") {
             std::ofstream(root / "saturation-cancel") << message.at("id");
-        } else if (type == "profile") {
-            if (first && mode == "lost-reply") return;
-            if (first && mode == "bad-reply") {
-                reply({{"type", "profile"}});
+        } else if (type == "models") {
+            candidate_root = message.at("root").get<std::string>();
+            reply({{"type", "models"}, {"model_root", candidate_root}, {"catalog", catalog}});
+            std::ofstream(root / "folder-validated") << candidate_root;
+        } else if (type == "finish_models") {
+            if (message.at("activate") == true) {
+                require(read_json(root / "preferences.json").value("model_root", "") == candidate_root,
+                    "The helper was asked to activate an unsaved folder");
+                active_root = candidate_root;
+                if (mode == "folder-crash" && first) return;
             } else {
-                auto profile = message.at("profile");
-                std::ofstream(root / "preferences.json") << profile;
-                reply({{"type", "profile"}, {"profile", profile}});
+                std::ofstream(root / "folder-discarded") << "1";
             }
+            reply({{"type", "models_finished"}});
         } else if (type == "speak") {
             std::ofstream(root / "active") << "1";
             if (mode == "close" || (first && mode == "timeout-first")) continue;
             wait_for([&] { return fs::exists(root / "continue"); }, "Never released test helper");
             const auto id = bytes(message.at("id").get<std::uint64_t>(), 8);
+            if (first && (mode == "done-eof" || mode == "truncated" || mode == "eof" || mode == "cancel-eof")) {
+                if (mode == "cancel-eof") continue;
+                send("P" + id + bytes(0, 8) + std::string(1920 * 4, '\0'));
+                if (mode == "done-eof")
+                    reply({{"type", "done"}, {"id", message.at("id")}, {"status", "ok"}, {"loaded_model", "phonon-31m-en"}});
+                if (mode == "truncated") std::cout << bytes(32, 4) << "J{" << std::flush;
+                return;
+            }
+            if (mode == "independent" && primary && message.at("text") == "Fail.") {
+                std::ofstream(root / "primary-stopped") << "1";
+                return;
+            }
+            if (mode == "reported-limit" || mode == "independent") {
+                send("P" + id + bytes(0, 8) + std::string(1920 * 4, '\0'));
+                reply({{"type", "done"}, {"id", message.at("id")},
+                       {"status", mode == "reported-limit" ? "output_limit" : "ok"},
+                       {"loaded_model", message.at("options").at("model")}});
+                continue;
+            }
             if (mode == "timeout-gap") {
                 send("P" + id + bytes(0, 8) + std::string(1920 * 4, '\0'));
+                continue;
+            }
+            if (mode == "burst") {
+                for (unsigned block = 0; block < (primary ? 750u : 30u); ++block)
+                    send("P" + id + bytes(block * 1920u, 8) + std::string(1920 * 4, '\0'));
+                reply({{"type", "done"}, {"id", message.at("id")}, {"status", "ok"},
+                       {"loaded_model", message.at("options").at("model")}});
+                std::ofstream(root / (primary ? "primary-sent" : "secondary-sent")) << "1";
                 continue;
             }
             const unsigned blocks = mode == "backlog" || mode == "stalled" ? 650u : spoken ? 1u : 751u;
@@ -133,17 +193,19 @@ void check_saved(Fixture& fixture, Service& service) {
     pending += ".pending";
     wait_for([&] { return fixture.saved_profile() == "faa" && !fs::exists(pending); },
         "Pending profile did not reach the preferences file");
-    require(service.ready() && service.profile() == faa && service.preferences_error().empty(),
+    require(service.profile() == faa && service.preferences_error().empty(),
         "Service did not acknowledge the recovered profile");
 }
 
-void check_profile(const fs::path& binary, const char* mode) {
-    Fixture fixture(binary, mode);
-    Service service(fixture.engine, fixture.root, fixture.prefs);
-    wait_for([&] { return service.ready(); }, "Fixture never started");
-    service.save_profile(faa);
-    check_saved(fixture, service);
-    require(fs::file_size(fixture.root / "launched") == 2, "Failed profile reply did not restart the helper once");
+void check_profile_replay(const fs::path& binary) {
+    Fixture fixture(binary, "close");
+    auto pending = fixture.prefs;
+    pending += ".pending";
+    std::ofstream(pending) << faa;
+    Service restored(fixture.engine, fixture.root, fixture.prefs, Service::default_idle_timeout,
+                     Json::object(), EngineMode::Disabled);
+    check_saved(fixture, restored);
+    require(!fs::exists(fixture.root / "launched"), "Replaying the profile launched a disabled engine");
 }
 
 void check_close(const fs::path& binary) {
@@ -156,13 +218,143 @@ void check_close(const fs::path& binary) {
         wait_for([&] { return fs::exists(fixture.root / "active"); }, "Fixture request did not start");
         service.save_profile(faa);
     }
-    require(fixture.saved_profile() == "sera", "Test did not close with a pending write");
-    Service restored(fixture.engine, fixture.root, fixture.prefs, Service::default_idle_timeout,
-                     Json::object(), EngineMode::Disabled);
-    require(restored.set_engine_mode(EngineMode::Enabled), "Pending profile prevented engine activation");
-    wait_for([&] { return restored.ready(); }, "Fixture did not reopen");
-    require(restored.profile() == faa, "Reopened service exposed the old profile");
-    check_saved(fixture, restored);
+    require(fixture.saved_profile() == "faa", "Closing while the engine was busy lost the edit");
+}
+
+void check_preferences_while_busy(const fs::path& binary) {
+    Fixture fixture(binary, "independent");
+    auto writer = std::make_shared<PreferenceWriter>();
+    Service service(fixture.engine, fixture.root, fixture.prefs, Service::default_idle_timeout,
+                    Json::object(), EngineMode::Enabled, 2, writer);
+    std::ofstream(fixture.root / "continue") << "1";
+    wait_for([&] { return service.ready(); }, "Persistence fixture never started");
+    std::promise<void> entered, release;
+    const auto unblock = release.get_future().share();
+    writer->write(fixture.root / "unrelated.json", Json::object(), [&](bool) {
+        entered.set_value();
+        unblock.wait_for(3s);
+    });
+    require(entered.get_future().wait_for(2s) == std::future_status::ready, "Persistence worker never entered fixture");
+    service.save_profile(faa);
+    require(service.profile() == faa, "Pending edit is missing from the session");
+    std::uint64_t id = 0;
+    require(service.submit(1, "Continue speaking.", options, XSPEAK_COMPLETE, id) == XSPEAK_OK,
+        "Synthesis was blocked by pending storage");
+    wait_for([&] {
+        const auto events = service.drain();
+        return std::any_of(events.begin(), events.end(), [&](const auto& event) {
+            return event.id == id && event.kind == XSPEAK_DONE && event.status == XSPEAK_OK;
+        });
+    }, "Synthesis stopped while persistence was busy", 2s);
+    require(fixture.saved_profile() == "sera", "Profile was committed before its journal was written");
+    release.set_value();
+    check_saved(fixture, service);
+}
+
+void check_folder_commit(const fs::path& binary) {
+    Fixture fixture(binary, "folder");
+    auto writer = std::make_shared<PreferenceWriter>();
+    Service service(fixture.engine, fixture.root, fixture.prefs, Service::default_idle_timeout,
+                    Json::object(), EngineMode::Enabled, 2, writer);
+    wait_for([&] { return service.ready(); }, "Folder fixture never started");
+    std::promise<void> entered, release;
+    const auto unblock = release.get_future().share();
+    writer->write(fixture.root / "unrelated.json", Json::object(), [&](bool) {
+        entered.set_value();
+        unblock.wait_for(5s);
+    });
+    require(entered.get_future().wait_for(2s) == std::future_status::ready, "Persistence worker never entered fixture");
+    const auto requested = fixture.root / "new-models";
+    service.save_profile({{"radio_profile", "sera"}, {"temperature", 0.4}});
+    require(service.configure_models(ModelsAction::Apply, requested.u8string()) == XSPEAK_OK, "Folder change was rejected");
+    wait_for([&] { return fs::exists(fixture.root / "folder-validated"); }, "Folder validation was not completed", 2s);
+    require(service.models_folder().path == fixture.root.u8string() && service.models_folder().pending &&
+        !read_json(fixture.prefs).contains("model_root"), "An unsaved folder became active");
+    service.save_profile({{"radio_profile", "faa"}, {"temperature", 0.5}});
+    release.set_value();
+    wait_for([&] { return !service.models_folder().pending; }, "Folder activation was not completed");
+    writer->flush();
+    const auto saved = read_json(fixture.prefs);
+    require(service.models_folder().path == requested.u8string() &&
+        saved == Json{{"model_root", requested.u8string()}, {"radio_profile", "faa"}, {"temperature", 0.5}},
+        "The folder and the latest profile were not committed together");
+}
+
+void check_folder_write_error(const fs::path& binary) {
+    Fixture fixture(binary, "folder");
+    Service service(fixture.engine, fixture.root, fixture.prefs);
+    wait_for([&] { return service.ready(); }, "Folder error fixture never started");
+    const auto prior = service.catalog_revision();
+    fs::rename(fixture.prefs, fixture.root / "original.json");
+    fs::create_directory(fixture.prefs);
+    std::ofstream(fixture.prefs / "block") << "Keep the destination unwritable for rename";
+    require(service.configure_models(ModelsAction::Apply, (fixture.root / "new-models").u8string()) == XSPEAK_OK,
+        "Folder error probe was rejected");
+    wait_for([&] { return !service.models_folder().pending; }, "Folder error probe did not finish");
+    require(service.models_folder().path == fixture.root.u8string() && service.catalog_revision() == prior &&
+        !service.models_folder().error.empty() && !service.preferences_error().empty() &&
+        !service.profile().contains("model_root") && fs::exists(fixture.root / "folder-discarded"),
+        "An unwritable destination replaced the working folder");
+}
+
+void check_folder_restart(const fs::path& binary) {
+    Fixture fixture(binary, "folder-crash");
+    const auto requested = (fixture.root / "new-models").u8string();
+    {
+        Service service(fixture.engine, fixture.root, fixture.prefs);
+        wait_for([&] { return service.ready(); }, "Folder restart fixture never started");
+        require(service.configure_models(ModelsAction::Apply, requested) == XSPEAK_OK, "Folder restart probe was rejected");
+        wait_for([&] { return service.ready() && service.models_folder().path == requested; },
+            "Reconnect did not restore the committed folder after losing the activation reply");
+        require(fs::file_size(fixture.root / "launched") == 2, "Fixture did not reconnect");
+    }
+    Service restored(fixture.engine, fixture.root, fixture.prefs);
+    wait_for([&] { return restored.ready(); }, "New service did not start");
+    require(restored.models_folder().path == requested && restored.profile().value("radio_profile", "") == "sera",
+        "Reopening lost the folder or profile");
+}
+
+void check_folder_picker(const fs::path& binary) {
+    Fixture fixture(binary, "independent");
+    Service service(fixture.engine, fixture.root, fixture.prefs);
+    FolderPicker picker(fixture.engine);
+    std::ofstream(fixture.root / "continue") << "1";
+    wait_for([&] { return service.ready(); }, "Picker fixture did not start");
+    require(picker.open(Json::object()) && !picker.open(Json::object()), "More than one picker was allowed");
+    wait_for([&] { return fs::exists(fixture.root / "picker-open"); }, "Picker helper did not appear");
+    std::uint64_t id = 0;
+    require(service.submit(1, "Speak with the picker open.", options, XSPEAK_COMPLETE, id) == XSPEAK_OK,
+        "An open picker prevented synthesis");
+    wait_for([&] {
+        const auto events = service.drain();
+        return std::any_of(events.begin(), events.end(), [&](const Event& event) {
+            return event.id == id && event.kind == XSPEAK_DONE && event.status == XSPEAK_OK;
+        });
+    }, "The picker interrupted synthesis");
+    require(picker.pending() && !service.models_folder().pending, "Picker became a models transaction");
+    std::ofstream(fixture.root / "picker-release") << "1";
+    std::optional<FolderPicker::Selection> selection;
+    wait_for([&] { selection = picker.take(); return selection.has_value(); }, "Picker returned no result");
+    require(selection->error.empty() && selection->path == (fixture.root / "new-models").u8string() &&
+        service.models_folder().path == fixture.root.u8string(), "Browsing activated a folder before Apply");
+    require(service.configure_models(ModelsAction::Apply, selection->path) == XSPEAK_OK, "Selected folder could not be applied");
+    wait_for([&] { return !service.models_folder().pending; }, "Apply did not complete");
+    require(service.models_folder().path == selection->path, "Apply did not activate the selected folder");
+}
+
+void check_profile_storage_error(const fs::path& binary) {
+    Fixture fixture(binary, "independent");
+    auto pending = fixture.prefs;
+    pending += ".pending";
+    Service service(fixture.engine, fixture.root, fixture.prefs);
+    wait_for([&] { return service.ready(); }, "Storage error fixture never started");
+    fs::create_directory(pending);
+    service.save_profile(faa);
+    wait_for([&] { return !service.preferences_error().empty(); }, "Journal failure was not reported");
+    require(fixture.saved_profile() == "sera", "An unjournaled edit was committed");
+    fs::remove(pending);
+    service.save_profile(faa);
+    check_saved(fixture, service);
 }
 
 void check_synthesis_timeout(const fs::path& binary, bool with_audio, std::uint32_t delivery) {
@@ -237,6 +429,196 @@ void check_audio_limit(const fs::path& binary, const std::string& mode) {
         "An audio limit affected an unrelated request");
     require(service.ready() && fs::file_size(fixture.root / "launched") == 1, "Audio limit restarted the helper");
 }
+void check_reported_limit(const fs::path& binary, std::uint32_t delivery) {
+    Fixture fixture(binary, "reported-limit");
+    std::ofstream(fixture.root / "continue") << "1";
+    Service service(fixture.engine, fixture.root);
+    wait_for([&] { return service.ready(); }, "Limit fixture never started");
+    std::uint64_t id = 0;
+    require(service.submit(1, "Limit.", options, delivery, id) == XSPEAK_OK, "Could not send limit probe");
+    bool done = false;
+    unsigned audio = 0;
+    wait_for([&] {
+        for (const auto& event : service.drain()) {
+            require(event.id == id, "Wrong request reached the client");
+            if (event.kind == XSPEAK_AUDIO) ++audio;
+            if (event.kind == XSPEAK_DONE) {
+                require(event.status == XSPEAK_OUTPUT_LIMIT, "Helper duration limit returned the wrong status");
+                done = true;
+            }
+        }
+        return done;
+    }, "Helper duration limit did not finish the request");
+    require(audio == (delivery == XSPEAK_STREAM ? 1u : 0u), "Partial audio was delivered in complete mode");
+    require(service.ready() && fs::file_size(fixture.root / "launched") == 1, "Duration limit restarted the helper");
+}
+
+void check_channel_end(const fs::path& binary, const std::string& mode, unsigned expected) {
+    Fixture fixture(binary, mode);
+    std::ofstream(fixture.root / "continue") << "1";
+    Service service(fixture.engine, fixture.root);
+    wait_for([&] { return service.ready(); }, "Channel fixture never started");
+    std::uint64_t id = 0;
+    require(service.submit(1, "Closing helper.", options, XSPEAK_COMPLETE, id) == XSPEAK_OK, "Could not start channel probe");
+    if (mode == "cancel-eof") {
+        wait_for([&] { return fs::exists(fixture.root / "active"); }, "Cancellation probe did not start");
+        require(service.cancel(1, id) == XSPEAK_OK, "Cancellation was not accepted");
+    }
+    unsigned terminal = 0, audio = 0;
+    const auto consume = [&] {
+        for (const auto& event : service.drain()) {
+            require(event.id == id, "Unexpected channel probe event");
+            if (event.kind == XSPEAK_AUDIO) {
+                require(!terminal && event.samples.size() == 1920, "Audio did not precede its terminal event");
+                ++audio;
+            }
+            if (event.kind == XSPEAK_DONE) {
+                require(event.status == expected && !terminal, "Channel closed with an incorrect or duplicate terminal status");
+                ++terminal;
+            }
+        }
+    };
+    wait_for([&] { consume(); return terminal == 1; }, "Channel closure did not terminate the request");
+    wait_for([&] {
+        consume();
+        return fs::file_size(fixture.root / "launched") == 2 && service.ready();
+    }, "Helper did not reconnect after its channel closed");
+    require(audio == (expected == XSPEAK_OK ? 1u : 0u), "Unexpected partial audio in complete mode");
+}
+
+void check_closed_input(const fs::path& binary) {
+    Fixture fixture(binary, "write-closed");
+    Service service(fixture.engine, fixture.root);
+    wait_for([&] { return service.ready() && fs::exists(fixture.root / "input-closed"); },
+        "The helper did not close its input while keeping its output open");
+    service.set_ui_strings({{"error.preferences", "Storage failure"}});
+    wait_for([&] { return service.engine_status().failure == EngineFailure::Connection; },
+        "A broken write channel left the engine ready", 2s);
+    wait_for([&] { return service.ready(); }, "The helper did not recover from a broken write channel");
+}
+
+void check_protocol(const fs::path& binary) {
+    Fixture fixture(binary, "old-protocol");
+    Service service(fixture.engine, fixture.root);
+    wait_for([&] { return service.engine_status().failure == EngineFailure::Connection; },
+        "An incompatible private protocol was accepted");
+    std::uint64_t id = 0;
+    require(service.submit(1, "Never sent.", options, XSPEAK_STREAM, id) == XSPEAK_UNAVAILABLE && id == 0,
+        "An incompatible helper accepted a request");
+}
+
+void check_independent_routing(const fs::path& binary) {
+    Fixture fixture(binary, "independent");
+    std::ofstream(fixture.root / "continue") << "1";
+    EnginePool pool(fixture.engine, fixture.root, fixture.prefs, Json::object(), EngineMode::Enabled, 2, 1);
+    pool.set_model_policy({"phonon-40m-en", "q8", true, std::nullopt});
+    wait_for([&] { return pool.ready(); }, "Primary fixture never started");
+
+    std::map<std::uint64_t, unsigned> terminals;
+    const auto drain = [&] {
+        for (const auto& event : pool.drain()) {
+            if (event.kind == XSPEAK_DONE)
+                require(terminals.emplace(event.id, event.status).second, "Duplicate terminal event");
+        }
+    };
+    std::uint64_t warm = 0, fail = 0, secondary = 0, queued_primary = 0;
+    require(pool.submit(1, "Warm up.", options, XSPEAK_STREAM, warm) == XSPEAK_OK, "Could not warm the secondary helper");
+    wait_for([&] { drain(); return terminals.count(warm); }, "Secondary fixture did not warm up");
+    require(terminals.at(warm) == XSPEAK_OK, "Secondary warm-up failed");
+
+    require(pool.submit(2, "Fail.", Json::object(), XSPEAK_STREAM, fail) == XSPEAK_OK &&
+        pool.submit(3, "Continue on secondary.", options, XSPEAK_COMPLETE, secondary) == XSPEAK_OK &&
+        pool.submit(4, "Queued for primary.", Json::object(), XSPEAK_STREAM, queued_primary) == XSPEAK_OK,
+        "Could not queue routing probes");
+    wait_for([&] { drain(); return terminals.size() == 4; }, "The primary outage blocked the secondary queue");
+    require(!pool.ready() && terminals.at(secondary) == XSPEAK_OK && terminals.at(fail) == XSPEAK_ENGINE_LOST &&
+        terminals.at(queued_primary) == XSPEAK_ENGINE_LOST, "Requests received incorrect statuses after a primary outage");
+    XSpeakRequest status{};
+    status.version = XSPEAK_ABI_VERSION;
+    status.struct_size = sizeof(status);
+    status.operation = XSPEAK_GET_STATUS;
+    require(pool.request(3, status, Json::object()) == XSPEAK_OK && status.ready,
+        "A healthy secondary was not advertised while the primary was down");
+    std::uint64_t fallback = 0, unavailable = 0;
+    require(pool.submit(3, "New request for the auxiliary model.", options, XSPEAK_COMPLETE, fallback) == XSPEAK_OK &&
+        pool.submit(4, "Requires primary.", Json::object(), XSPEAK_STREAM, unavailable) == XSPEAK_UNAVAILABLE,
+        "The one-synthesis degraded routing policy was not applied");
+    wait_for([&] { drain(); return terminals.count(fallback); }, "New auxiliary request was held until primary recovery");
+    require(!pool.ready() && terminals.at(fallback) == XSPEAK_OK, "Primary recovery was required by the new auxiliary request");
+    std::ofstream(fixture.root / "recover-primary") << "1";
+    wait_for([&] { return pool.ready(); }, "Primary fixture did not recover");
+}
+
+void check_default_fallback(const fs::path& binary) {
+    Fixture fixture(binary, "independent");
+    std::ofstream(fixture.root / "continue") << "1";
+    EnginePool pool(fixture.engine, fixture.root, fixture.prefs, Json::object(), EngineMode::Enabled, 2, 2);
+    pool.set_model_policy({"phonon-40m-en", "q8", true, std::nullopt});
+    wait_for([&] { return pool.ready(); }, "Two-synthesis fixture did not start");
+    auto render = [&](const char* text, const Json& settings, unsigned result) {
+        std::uint64_t id = 0;
+        require(pool.submit(3, text, settings, XSPEAK_COMPLETE, id) == XSPEAK_OK, "Fallback probe was rejected");
+        wait_for([&] {
+            const auto events = pool.drain();
+            for (const auto& event : events) {
+                if (event.id == id && event.kind == XSPEAK_DONE) {
+                    require(event.status == result, "Wrong fallback status");
+                    return true;
+                }
+            }
+            return false;
+        }, "Fallback probe did not finish");
+    };
+    render("Warm up.", options, XSPEAK_OK);
+    render("Fail.", Json::object(), XSPEAK_ENGINE_LOST);
+    require(!pool.ready(), "Fixture did not keep the primary unavailable");
+    render("Continue with the default model.", Json::object(), XSPEAK_OK);
+    require(!pool.ready(), "Default fallback depended on recovering the primary");
+}
+
+void check_burst_delivery(const fs::path& binary) {
+    Fixture fixture(binary, "burst");
+    std::ofstream(fixture.root / "continue") << "1";
+    EnginePool pool(fixture.engine, fixture.root, fixture.prefs, Json::object(), EngineMode::Enabled, 2, 2);
+    pool.set_model_policy({"phonon-40m-en", "q8", true, std::nullopt});
+    wait_for([&] { return pool.ready(); }, "Burst fixture never started");
+    std::uint64_t primary = 0, secondary = 0;
+    require(pool.submit(1, "Long stream.", Json::object(), XSPEAK_STREAM, primary) == XSPEAK_OK &&
+        pool.submit(2, "Short stream.", options, XSPEAK_STREAM, secondary) == XSPEAK_OK, "Could not submit burst probes");
+    wait_for([&] {
+        pool.advance();
+        return fs::exists(fixture.root / "primary-sent") && fs::exists(fixture.root / "secondary-sent");
+    }, "Both bursts did not fill the delivery queues");
+
+    std::map<std::uint64_t, std::size_t> offsets;
+    std::map<std::uint64_t, unsigned> results;
+    const auto first = pool.next_event();
+    const auto other = pool.next_event();
+    require(first && other && first->kind == XSPEAK_AUDIO && other->kind == XSPEAK_AUDIO &&
+        first->id != other->id, "A burst starved another ready client");
+    offsets[first->id] = first->samples.size();
+    offsets[other->id] = other->samples.size();
+    require(pool.cancel(2, secondary) == XSPEAK_OK, "Cancellation of a buffered stream was rejected");
+    wait_for([&] {
+        pool.advance();
+        for (unsigned step = 0; step < 8; ++step) {
+            const auto event = pool.next_event();
+            if (!event) break;
+            if (event->kind == XSPEAK_DONE) {
+                require(results.emplace(event->id, event->status).second, "Burst returned two terminal results");
+            } else {
+                require(event->id == primary && offsets.at(primary) == event->offset && !results.count(primary),
+                    "Burst had a gap, a duplicate or audio after cancellation");
+                offsets[primary] += event->samples.size();
+            }
+        }
+        return results.size() == 2;
+    }, "The split delivery did not finish the two bursts");
+    require(offsets.at(primary) == max_samples && offsets.at(secondary) == 1920 &&
+        results.at(primary) == XSPEAK_OK && results.at(secondary) == XSPEAK_CANCELLED,
+        "Unexpected delivery results after the burst");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -246,16 +628,32 @@ int main(int argc, char** argv) {
             helper(binary.parent_path());
             return 0;
         }
-        check_profile(binary, "lost-reply");
-        check_profile(binary, "bad-reply");
+        check_profile_replay(binary);
         check_close(binary);
+        check_preferences_while_busy(binary);
+        check_folder_commit(binary);
+        check_folder_write_error(binary);
+        check_folder_restart(binary);
+        check_folder_picker(binary);
+        check_profile_storage_error(binary);
         check_audio_limit(binary, "length");
         check_audio_limit(binary, "backlog");
         check_audio_limit(binary, "stalled");
+        check_reported_limit(binary, XSPEAK_STREAM);
+        check_reported_limit(binary, XSPEAK_COMPLETE);
+        check_channel_end(binary, "done-eof", XSPEAK_OK);
+        check_channel_end(binary, "eof", XSPEAK_ENGINE_LOST);
+        check_channel_end(binary, "truncated", XSPEAK_ENGINE_LOST);
+        check_channel_end(binary, "cancel-eof", XSPEAK_CANCELLED);
+        check_closed_input(binary);
+        check_protocol(binary);
+        check_independent_routing(binary);
+        check_default_fallback(binary);
+        check_burst_delivery(binary);
         check_synthesis_timeout(binary, false, XSPEAK_STREAM);
         check_synthesis_timeout(binary, true, XSPEAK_STREAM);
         check_synthesis_timeout(binary, true, XSPEAK_COMPLETE);
-        std::cout << "Profile recovery, malformed replies, audio backpressure and synthesis timeouts passed\n";
+        std::cout << "Persistence, channel recovery, burst delivery and synthesis timeouts passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

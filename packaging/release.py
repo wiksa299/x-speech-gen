@@ -4,6 +4,7 @@ import argparse
 from hashlib import file_digest
 import json
 from pathlib import Path
+import re
 import struct
 import sys
 import tomllib
@@ -65,6 +66,25 @@ def matches_target(path, target):
         return False
 
 
+def verify_build(install, binaries):
+    try:
+        manifest = json.loads((install / "build-manifest.json").read_text(encoding="utf-8"))
+        build_id = manifest["build_id"]
+        hashes = manifest["sha256"]
+        if not re.fullmatch(r"[0-9a-f]{64}", build_id):
+            raise ValueError("invalid build ID")
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"Invalid CMake build manifest: {error}") from error
+
+    for role, name in zip(("provider", "diagnostic", "engine"), binaries, strict=True):
+        with (install / name).open("rb") as file:
+            if not isinstance(hashes, dict) or file_digest(file, "sha256").hexdigest() != hashes.get(role):
+                raise ValueError(f"Staged binary differs from the CMake install: {name}")
+    marker = f"XSPEAK_BUILD_ID:{build_id}:end".encode("ascii")
+    if marker not in (install / binaries[-1]).read_bytes():
+        raise ValueError("The staged helper was built from different sources. Rebuild all binaries together.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("install", type=Path)
@@ -76,7 +96,7 @@ def main():
     module = {"windows": "win", "linux": "lin", "macos": "mac"}[args.target.split("-")[0]]
     binaries = [f"X-Speech-Speak/64/{module}.xpl", f"X-Speech-Speak-Diagnostic/64/{module}.xpl",
                 "X-Speech-Speak/bin/xspeak-engine" + (".exe" if module == "win" else "")]
-    required = ["README.md", "LICENSE", "xspeech_speak.h", "include/xspeech_speak.h", "licenses/rust/index.tsv",
+    required = ["README.md", "LICENSE", "xspeech_speak.h", "include/xspeech_speak.h", "licenses/rust/index.tsv", "build-manifest.json",
                 "X-Speech-Speak/NotoSans-Regular.ttf", *binaries]
     catalogs = {"en.json", "fr.json", "es.json"}
     catalogs.update(path.name for path in (args.install / "X-Speech-Speak/locales").glob("*.json"))
@@ -88,6 +108,10 @@ def main():
         binary = args.install / name
         if binary.is_symlink() or not matches_target(binary, args.target):
             parser.error(f"Staged binary does not match {args.target}: {name}")
+    try:
+        verify_build(args.install, binaries)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     for row in metadata["files"]:
         if not matches(args.models / row["path"], row):
             parser.error(f"Asset does not match the release manifest: {row['path']}")

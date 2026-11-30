@@ -58,21 +58,6 @@ int read_interface_language(const std::filesystem::path& path) {
     return found == interface_languages.end() ? 0 : int(found - interface_languages.begin());
 }
 
-bool save_interface_language(const std::filesystem::path& path, int selection) {
-    auto temporary = path;
-    temporary += ".tmp";
-    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-    file << nlohmann::json{{"interface_language", interface_languages.at(selection)}}.dump(2) << '\n';
-    file.close();
-    std::error_code error;
-    if (file) {
-        std::filesystem::rename(temporary, path, error);
-        if (!error) return true;
-    }
-    std::filesystem::remove(temporary, error);
-    return false;
-}
-
 void Locale::load(const std::filesystem::path& root, int selection) {
     using Json = nlohmann::json;
     const auto english = Json::parse(english_json);

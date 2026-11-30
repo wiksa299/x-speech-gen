@@ -30,6 +30,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <thread>
 
@@ -67,9 +68,17 @@ struct Plugin {
     void (*receive)(int, int, void*) = nullptr;
 };
 std::array<Plugin, 5> plugins;
-struct Result { int owner = 0; std::uint64_t samples = 0; unsigned chunks = 0, status = XSPEAK_UNAVAILABLE; bool done = false; std::string detail; };
+struct Result {
+    int owner = 0;
+    std::uint64_t samples = 0;
+    unsigned chunks = 0, status = XSPEAK_UNAVAILABLE;
+    bool done = false;
+    double energy = 0.;
+    std::string detail;
+};
 std::map<std::uint64_t, Result> results;
 std::uint64_t cancel_at_first_audio = 0;
+std::optional<unsigned> callbacks_this_frame;
 
 void require(bool condition, const char* message) {
     if (!condition) { std::cerr << message << '\n'; std::exit(1); }
@@ -112,7 +121,10 @@ void load(int id, const char* binary, fs::path apparent) {
 void pump() {
     current = 1;
     auto& provider = plugins[1];
+    callbacks_this_frame = 0;
     provider.flight(-1.f, -1.f, 0, provider.flight_ref);
+    require(*callbacks_this_frame <= 8, "X-Plane frame exceeded the audio delivery event budget");
+    callbacks_this_frame.reset();
 }
 template<class Predicate> void wait_for(Predicate ready, const char* error) {
     const auto deadline = Clock::now() + 30s;
@@ -174,6 +186,7 @@ void XPLMSendMessageToPlugin(XPLMPluginID id, int message, void* parameter) {
     if (plugins[id].receive) plugins[id].receive(sender, message, parameter);
     else {
         require(sender == 1 && message == XSPEAK_MESSAGE_EVENT, "Unexpected event");
+        if (callbacks_this_frame) ++*callbacks_this_frame;
         const auto& event = *static_cast<const XSpeakEvent*>(parameter);
         auto& result = results.at(event.request_id);
         require(result.owner == id && !result.done, "Unowned or duplicate event");
@@ -187,6 +200,8 @@ void XPLMSendMessageToPlugin(XPLMPluginID id, int message, void* parameter) {
             }
             ++result.chunks;
             result.samples += event.sample_count;
+            for (std::uint32_t i = 0; i < event.sample_count; ++i)
+                result.energy += static_cast<double>(event.samples[i]) * event.samples[i];
         } else {
             require(event.kind == XSPEAK_DONE, "Unknown event kind");
             result.done = true;
@@ -399,7 +414,10 @@ int main(int argc, char** argv) {
     std::ofstream(root / "X-Speech-Speak.json") << R"({
         "model": "phonon-31m-en", "language": "fr", "voice": null,
         "radio_profile": "faa", "model_load": "first_use",
-        "model_unload": "inactivity", "model_idle_minutes": 12
+        "model_unload": "inactivity", "model_idle_minutes": 12,
+        "weight_format": "q8", "allow_secondary_model": true,
+        "secondary_unload": "inactivity", "secondary_idle_minutes": 4,
+        "temperature": "broken", "seed": 42, "duration_delta": 0, "max_tokens_per_chunk": 50, "gain_db": -6
     })";
     const auto engine_preferences = root / "X-Speech-Speak-engine.json";
     std::ofstream(engine_preferences) << R"({"enabled":false,"cpu_threads":1})";
@@ -460,7 +478,9 @@ int main(int argc, char** argv) {
     std::string catalog(sequence.result_bytes, '\0');
     sequence.result = catalog.data();
     sequence.result_capacity = sequence.result_bytes;
-    require(request(3, sequence).status == XSPEAK_OK && catalog.find("phonon-40m-en") != std::string::npos, "Capability content");
+    require(request(3, sequence).status == XSPEAK_OK && catalog.find("phonon-40m-en") != std::string::npos &&
+        catalog.find("\"allow_secondary_model\":true") != std::string::npos &&
+        catalog.find("\"weight_format\":\"q8\"") != std::string::npos, "Capability content or saved model settings");
     show(1);
     show(1);
     show(2);
@@ -471,6 +491,11 @@ int main(int argc, char** argv) {
 
     const std::string text = "Heading {heading:270}, runway {runway:09L}, speed {speed:300}.";
     auto speak = make_request(XSPEAK_SPEAK);
+    const std::string bad_text("Invalid \xc3x");
+    speak.text = view(bad_text);
+    const auto rejected = request(3, speak);
+    require(rejected.status == XSPEAK_BAD_REQUEST && rejected.request_id == 0,
+        "Malformed UTF-8 was accepted");
     speak.text = view(text);
     speak.options = XSPEAK_SEED;
     speak.seed = 42;
@@ -478,8 +503,10 @@ int main(int argc, char** argv) {
     const auto first = request(3, speak);
     speak.delivery = XSPEAK_COMPLETE;
     speak.radio_profile = XSPEAK_FAA;
+    speak.options |= XSPEAK_GAIN_DB;
     const auto other = request(4, speak);
     speak.radio_profile = XSPEAK_SERA;
+    speak.options = XSPEAK_SEED;
     const auto sera = request(3, speak);
     require(first.status == XSPEAK_OK && other.status == XSPEAK_OK && sera.status == XSPEAK_OK, "Native requests rejected");
     results[first.request_id].owner = 3;
@@ -492,6 +519,10 @@ int main(int argc, char** argv) {
     require(results[first.request_id].samples == results[other.request_id].samples &&
         results[sera.request_id].status == XSPEAK_OK &&
         results[sera.request_id].samples != results[first.request_id].samples, "Saved FAA default or SERA override ignored");
+    const auto default_energy = results[first.request_id].energy;
+    const auto override_energy = results[other.request_id].energy;
+    require(default_energy > override_energy * 0.23 && default_energy < override_energy * 0.29,
+        "Saved gain or request override was ignored");
 
     std::string longer;
     for (int i = 0; i < 16; ++i) longer += "Hold short of runway {runway:09L}. ";

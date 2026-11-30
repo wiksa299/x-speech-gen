@@ -5,12 +5,14 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace xspeak {
 
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
+inline constexpr int protocol_version = 1;
 
 struct Frame {
     Json message;
@@ -19,14 +21,25 @@ struct Frame {
     std::vector<float> samples;
 };
 
+enum class ChannelEnd { Open, Closed, InvalidFrame };
+
+struct ProcessInput {
+    std::vector<Frame> frames;
+    ChannelEnd end;
+    bool write_closed;
+};
+
 class Process {
 public:
     Process(fs::path executable, std::function<void()> on_input);
     ~Process();
     bool start();
+    static std::string encode(const Json& message);
     bool send(const Json& message);
-    std::vector<Frame> receive();
+    bool send_frame(std::string frame, bool control = false);
+    ProcessInput receive();
     bool failed() const;
+    std::optional<std::uint64_t> resident_bytes() const;
     void stop();
 
 private:

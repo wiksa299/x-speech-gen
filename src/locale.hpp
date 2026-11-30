@@ -14,7 +14,6 @@ inline constexpr std::array interface_languages{"auto", "en", "fr", "es"};
 
 std::filesystem::path interface_preferences_path();
 int read_interface_language(const std::filesystem::path& path);
-bool save_interface_language(const std::filesystem::path& path, int selection);
 
 class Locale {
 public:

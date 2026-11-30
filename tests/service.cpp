@@ -15,6 +15,18 @@ void require(bool condition, const char* message) {
     if (!condition) { std::cerr << message << '\n'; std::exit(1); }
 }
 
+void write_oversized_catalog(const fs::path& root) {
+    fs::create_directory(root / "voices");
+    std::ofstream catalog(root / "voices.jsonl");
+    for (unsigned index = 0; index < 220; ++index) {
+        const auto id = "large-" + std::to_string(index);
+        const auto filename = "voices/" + id + ".safetensors";
+        std::ofstream(root / filename) << "placeholder";
+        catalog << Json{{"voice_id", id}, {"filename", filename}, {"language", "en"},
+                        {"locale", "en"}, {"name", std::string(120, '\x01')}} << '\n';
+    }
+}
+
 void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
     const auto scratch = fs::temp_directory_path() / ("xspeak-models-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -40,6 +52,19 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
         wait_for([&] { return service.ready(); }, "Service did not recover after the helper was restored");
         require(service.engine_status().failure == EngineFailure::None, "Launch error persisted after recovery");
     }
+    const auto oversized = scratch / "oversized";
+    const auto model = oversized / "models/phonon-31m-en";
+    fs::create_directories(model);
+    for (const auto* file : {"model.q8.gguf", "model.safetensors", "config.json", "tokenizer.json",
+                            "default-voice.safetensors"})
+        std::ofstream(model / file) << "placeholder";
+    write_oversized_catalog(oversized);
+    {
+        Service service(engine, oversized);
+        wait_for([&] { return service.ready(); }, "Oversized initial catalog blocked the handshake");
+        require(service.catalog().at("voices").empty() && !service.models_folder().error.empty(),
+            "Oversized initial catalog did not keep folder controls available");
+    }
     {
         Service service(engine, scratch, preferences, 150ms);
         wait_for([&] { return service.ready(); }, "Folder fixture did not start");
@@ -56,6 +81,12 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
         change(ModelsAction::Apply, model_assets);
         require(service.models_folder().path == model_assets.u8string() &&
             service.models_folder().error.empty(), "Valid folder not applied");
+        const auto before_rejection = service.catalog_revision();
+        const auto original_catalog = service.catalog();
+        change(ModelsAction::Apply, oversized);
+        require(service.models_folder().path == model_assets.u8string() && !service.models_folder().error.empty() &&
+            service.catalog_revision() == before_rejection && service.catalog() == original_catalog,
+            "Oversized custom catalog replaced a working folder");
         const auto previous = service.catalog_revision();
         change(ModelsAction::Rescan);
         require(service.catalog_revision() > previous, "Rescan did not refresh the catalog");
@@ -90,7 +121,7 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
             return previewed;
         }, "No response from the new models folder");
         const auto restored = service.profile();
-        require(restored.value("radio_profile", "") == "sera", "Worker did not reload preferences on wake");
+        require(restored.value("radio_profile", "") == "faa", "Waking the helper replaced the provider profile");
         require(restored.value("model_load", "") == "activation" &&
             restored.value("model_unload", "") == "inactivity" &&
             restored.value("model_idle_minutes", 0) == 12, "Worker lost model lifecycle preferences on wake");
@@ -100,7 +131,8 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
         Service service(engine, scratch, preferences);
         wait_for([&] { return service.ready(); }, "Folder fixture did not restart");
         require(service.models_folder().path == model_assets.u8string(), "Models folder lost after restart");
-        require(service.profile().value("model_idle_minutes", 0) == 12, "Idle delay lost after restart");
+        require(service.profile().value("model_idle_minutes", 0) == 12 &&
+            service.profile().value("radio_profile", "") == "sera", "Provider did not reload settings on restart");
         require(service.configure_models(ModelsAction::Default) == XSPEAK_OK, "Default folder rejected");
         wait_for([&] { return !service.models_folder().pending; }, "Default folder reset did not finish");
         require(service.models_folder().path == scratch.u8string(), "Wrong reset folder");
@@ -109,7 +141,161 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
         require(!saved.contains("model_root") && saved.value("radio_profile", "") == "sera",
             "Resetting the folder lost other preferences");
     }
+    {
+        fs::remove(oversized / "voices.jsonl");
+        Service service(engine, oversized, preferences);
+        wait_for([&] { return service.ready(); }, "Rescan fixture did not start");
+        const auto original_catalog = service.catalog();
+        const auto before_rescan = service.catalog_revision();
+        write_oversized_catalog(oversized);
+        require(service.configure_models(ModelsAction::Rescan) == XSPEAK_OK, "Rescan probe was rejected");
+        wait_for([&] { return !service.models_folder().pending; }, "Oversized rescan did not finish");
+        require(!service.models_folder().error.empty() && service.catalog() == original_catalog &&
+            service.catalog_revision() == before_rescan, "Oversized rescan replaced the working catalog");
+    }
+    {
+        std::ofstream(preferences) << Json{{"model_root", oversized.u8string()}, {"radio_profile", "faa"},
+                                          {"temperature", "broken"}};
+        Service service(engine, model_assets, preferences);
+        wait_for([&] { return service.ready(); }, "Oversized saved catalog blocked the handshake");
+        require(service.models_folder().path == model_assets.u8string() && !service.models_folder().error.empty() &&
+            service.profile().value("radio_profile", "") == "faa",
+            "Invalid saved catalog did not fall back without losing other preferences");
+        std::ifstream file(preferences);
+        require(Json::parse(file).value("model_root", "") == oversized.u8string(),
+            "Fallback silently rewrote the saved models directory");
+    }
+    {
+        auto journal = preferences;
+        journal += ".pending";
+        std::ofstream(journal) << Json{{"radio_profile", "sera"}};
+        Service service(engine, model_assets, preferences);
+        wait_for([&] { return service.ready() && !fs::exists(journal); }, "Old journal was not recovered");
+        require(service.profile().value("radio_profile", "") == "sera" &&
+            service.profile().value("model_root", "") == oversized.u8string() &&
+            service.models_folder().path == model_assets.u8string(), "Journal replay lost the configured folder");
+    }
     fs::remove_all(scratch);
+}
+
+void test_engine_pool(const fs::path& engine, const fs::path& model_assets) {
+    EnginePool pool(engine, model_assets, {}, Json::object(), EngineMode::Enabled, 2, 2);
+    pool.set_synthesis_timeouts({20, 12});
+    pool.set_idle_timeout(std::nullopt);
+    const auto wait_for = [&](auto visit, auto done, const char* failure) {
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            for (const auto& event : pool.drain()) visit(event);
+            if (done()) return;
+            std::this_thread::sleep_for(5ms);
+        }
+        require(false, failure);
+    };
+    const auto ignore = [](const Event&) {};
+    wait_for(ignore, [&] { return pool.ready(); }, "No engine pool catalog");
+    const auto installed = pool.installed_catalog();
+    const auto has_variant = [&](const std::string& model, const std::string& format) {
+        for (const auto& entry : installed.at("models"))
+            if (entry.at("id") == model) return model_has_format(entry, format);
+        return false;
+    };
+    const Json primary{{"model", "phonon-31m-en"}, {"language", "en"}};
+    const bool two_models = has_variant("phonon-40m-en", "q8");
+    const Json other{{"model", two_models ? "phonon-40m-en" : "phonon-31m-en"}, {"language", "en"}};
+    ModelPolicy policy{"phonon-31m-en", "q8", false, std::nullopt};
+    pool.set_model_policy(policy);
+    std::uint64_t rejected = 0;
+    if (two_models)
+        require(pool.submit(1, "A second model.", other, XSPEAK_STREAM, rejected) == XSPEAK_MODEL_UNAVAILABLE,
+            "A client loaded a secondary model without permission");
+    if (!has_variant(policy.default_model, "safetensors")) {
+        policy.weight_format = "safetensors";
+        pool.set_model_policy(policy);
+        require(pool.submit(1, "Missing weights.", primary, XSPEAK_STREAM, rejected) == XSPEAK_MODEL_UNAVAILABLE,
+            "The engine pool substituted a different weight format");
+        policy.weight_format = "q8";
+    }
+    policy.allow_secondary = true;
+    pool.set_model_policy(policy);
+    require(pool.catalog().at("allow_secondary_model") == true && pool.engine_status().synthesis_limit == 2,
+        "The engine pool did not publish its effective policy");
+    std::string long_text;
+    for (int i = 0; i < 10; ++i) long_text += "The cabin is now ready. ";
+    std::uint64_t first = 0, second = 0;
+    require(pool.submit(1, long_text, primary, XSPEAK_STREAM, first) == XSPEAK_OK &&
+        pool.submit(1, "Ready.", other, XSPEAK_COMPLETE, second) == XSPEAK_OK && first != second,
+        "Could not queue two distinct syntheses");
+    bool first_done = false, second_done = false, second_overtook_first = false;
+    std::uint64_t first_samples = 0, second_samples = 0;
+    wait_for([&](const Event& event) {
+        require(event.client == 1 && (event.id == first || event.id == second), "Invalid engine pool routing");
+        if (event.kind == XSPEAK_AUDIO) {
+            auto& samples = event.id == first ? first_samples : second_samples;
+            require(event.offset == samples && !event.samples.empty(), "Engine pool delivered invalid PCM offsets");
+            samples += event.samples.size();
+        } else if (event.kind == XSPEAK_DONE) {
+            require(event.status == XSPEAK_OK && event.stats.value("weight_format", "") == "q8",
+                "A simultaneous synthesis failed or used the wrong weight format");
+            if (event.id == first) first_done = true;
+            else {
+                second_done = true;
+                second_overtook_first = !first_done;
+            }
+        }
+    }, [&] { return first_done && second_done; }, "The simultaneous syntheses did not finish");
+    require(first_samples && second_samples && second_overtook_first, "The two syntheses ran sequentially");
+    require(pool.model_status().loaded_model == primary.at("model") &&
+        pool.secondary_model_status().loaded_model == other.at("model"), "Auxiliaries did not retain independent models");
+    pool.request_engine_memory_sample();
+    wait_for(ignore, [&] { return pool.engine_status().resident_bytes.value_or(0) > 0; },
+        "Could not read pool memory");
+
+    require(pool.submit(1, long_text, primary, XSPEAK_STREAM, first) == XSPEAK_OK &&
+        pool.submit(2, long_text, other, XSPEAK_STREAM, second) == XSPEAK_OK,
+        "Could not queue a concurrent cancellation test");
+    first_done = second_done = false;
+    bool cancelled = false;
+    wait_for([&](const Event& event) {
+        if (event.id == second && event.kind == XSPEAK_AUDIO && !cancelled) {
+            require(pool.cancel(1, second) == XSPEAK_NOT_FOUND && pool.cancel(2, second) == XSPEAK_OK,
+                "Cancellation did not respect engine-pool ownership");
+            cancelled = true;
+        }
+        if (event.kind != XSPEAK_DONE) return;
+        if (event.id == first) {
+            require(event.status == XSPEAK_OK, "Secondary cancellation interrupted the primary synthesis");
+            first_done = true;
+        } else if (event.id == second) {
+            require(event.status == XSPEAK_CANCELLED, "Secondary synthesis ignored cancellation");
+            second_done = true;
+        }
+    }, [&] { return first_done && second_done; }, "Concurrent cancellation did not finish");
+
+    policy.secondary_idle = 0ms;
+    pool.set_model_policy(policy);
+    wait_for(ignore, [&] { return pool.secondary_model_status().state == ModelState::Unloaded; },
+        "The secondary model was not released after use");
+    require(pool.model_status().loaded_model == primary.at("model"), "Releasing the secondary model changed the primary");
+    pool.set_synthesis_limit(1);
+    require(pool.restart_engine(), "Could not restart the engine pool");
+    wait_for(ignore, [&] { return pool.ready(); }, "Engine pool did not restart");
+    require(pool.engine_status().synthesis_limit == 1, "The sequential limit was not applied");
+    if (two_models) {
+        policy.secondary_idle = 200ms;
+        pool.set_model_policy(policy);
+        require(pool.submit(1, "Ready.", other, XSPEAK_COMPLETE, second) == XSPEAK_OK,
+            "Serial mode could not accept a secondary model");
+        second_done = false;
+        wait_for([&](const Event& event) {
+            if (event.id == second && event.kind == XSPEAK_DONE) {
+                require(event.status == XSPEAK_OK, "Serial mode could not synthesize the secondary model");
+                second_done = true;
+            }
+        }, [&] { return second_done; }, "Secondary synthesis never ended in serial mode");
+        require(pool.secondary_model_status().state == ModelState::Ready, "Secondary model was not retained on completion");
+        wait_for(ignore, [&] { return pool.secondary_model_status().state == ModelState::Unloaded; },
+            "Secondary model did not unload after inactivity");
+    }
 }
 
 int main(int argc, char** argv) {
@@ -122,6 +308,16 @@ int main(int argc, char** argv) {
     require(catalog.at("models").size() == 3, "Wrong model catalog");
     require(catalog.at("radio_profiles") == Json::array({"sera","faa"}), "Missing radio profiles");
     require(catalog.at("aviation_tags") == 2, "Spelling capability missing");
+    const auto& limits = catalog.at("limits");
+    const auto match_limit = [&](const char* name, auto range) {
+        require(limits.at(name) == Json::array({range.minimum, range.maximum}),
+            "Public synthesis limits differ from the helper limits");
+    };
+    match_limit("temperature", synthesis_limits::temperature);
+    match_limit("guidance", synthesis_limits::guidance);
+    match_limit("duration_delta", synthesis_limits::duration);
+    match_limit("max_tokens_per_chunk", synthesis_limits::tokens);
+    match_limit("gain_db", synthesis_limits::gain);
     std::uint64_t unsupported = 0;
     require(service.submit(1, "hello", {{"model","phonon-31m-en"},{"guidance",2.}}, XSPEAK_COMPLETE, unsupported) == XSPEAK_INCOMPATIBLE,
             "Unsupported guidance was accepted");
@@ -284,6 +480,17 @@ int main(int argc, char** argv) {
         }
         require(false, failure);
     };
+    const auto sample_memory = [&](std::uint64_t minimum) {
+        service.request_engine_memory_sample();
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto bytes = service.engine_status().resident_bytes.value_or(0);
+            if (bytes > minimum) return bytes;
+            std::this_thread::sleep_for(5ms);
+        }
+        require(false, "The service did not refresh the helper's resident memory");
+        return std::uint64_t{0};
+    };
     service.set_idle_timeout(0ms);
     wait_model(ModelState::Unloaded, "The current model was retained after switching to after each use");
     service.schedule_preload(options);
@@ -293,6 +500,7 @@ int main(int argc, char** argv) {
     require(preloaded.state == ModelState::Ready && preloaded.loaded_model == options.at("model").get<std::string>() &&
         service.drain().empty(),
         "Preloading sent audio or unloaded the model before its first use");
+    sample_memory(0);
 
     const auto check_model_queue = [&](int count, bool cold) {
         for (int i = 0; i < count; ++i) {
@@ -316,14 +524,17 @@ int main(int argc, char** argv) {
     check_model_queue(2, false);
     wait_model(ModelState::Unloaded, "Model was not unloaded after the synthesis queue drained");
     require(service.ready(), "Unloading lost the catalog");
-    require(service.engine_status().sleeping, "Idle helper did not report standby");
+    const auto standby = service.engine_status();
+    require(standby.sleeping && !standby.resident_bytes, "Standby published a resident memory sample");
     service.set_idle_timeout(std::nullopt);
     check_model_queue(1, true);
     std::this_thread::sleep_for(200ms);
     require(service.model_status().state == ModelState::Ready, "Model was unloaded in deactivation mode");
+    sample_memory(0);
     require(service.set_engine_mode(EngineMode::Suspended), "Idle helper could not be suspended");
     require(!service.ready() && !service.restart_engine() &&
         service.engine_status().mode == EngineMode::Suspended &&
+        !service.engine_status().resident_bytes &&
         service.model_status().state == ModelState::Unloaded, "Suspension kept the helper accessible or a model resident");
     std::uint64_t rejected = 0;
     require(service.submit(1, "The cabin is ready.", options, XSPEAK_COMPLETE, rejected) == XSPEAK_UNAVAILABLE,
@@ -334,9 +545,12 @@ int main(int argc, char** argv) {
     while (!service.ready() && std::chrono::steady_clock::now() < resume_deadline)
         std::this_thread::sleep_for(5ms);
     const auto resumed = service.engine_status();
-    require(resumed.ready && resumed.threads == 1 && !resumed.version.empty() && !resumed.phonon_version.empty(),
+    require(resumed.ready && resumed.threads == 1 && !resumed.version.empty() && !resumed.phonon_version.empty() &&
+        !resumed.resident_bytes,
         "Resumed helper did not report the configured threads and engine versions");
+    const auto unloaded_bytes = sample_memory(0);
     check_model_queue(1, true);
+    sample_memory(unloaded_bytes);
     const auto before_restart = service.catalog_revision();
     const auto incident_count = service.recent_incidents().size();
     require(service.engine_status().can_restart && service.restart_engine(), "Idle helper could not be restarted");
@@ -344,7 +558,7 @@ int main(int argc, char** argv) {
     while (service.catalog_revision() == before_restart && std::chrono::steady_clock::now() < restart_deadline)
         std::this_thread::sleep_for(5ms);
     const auto restarted = service.engine_status();
-    require(service.catalog_revision() > before_restart && restarted.ready && !restarted.restarting &&
+    require(service.catalog_revision() > before_restart && restarted.ready && !restarted.restarting && !restarted.resident_bytes &&
         service.model_status().loaded_model.empty(), "Manual restart did not replace the helper and unload the model");
     require(service.recent_incidents().size() == incident_count && service.drain().empty(),
         "Manual restart produced spurious failures or client events");
@@ -362,4 +576,5 @@ int main(int argc, char** argv) {
         "Disabled helper tried to initialize at startup");
 
     test_models_folder(fs::u8path(argv[1]), fs::absolute(fs::u8path(argv[2])));
+    test_engine_pool(fs::u8path(argv[1]), fs::absolute(fs::u8path(argv[2])));
 }

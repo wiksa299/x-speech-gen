@@ -1,8 +1,10 @@
 #include "clipboard.hpp"
+#include "folder_picker.hpp"
 #include "locale.hpp"
 #include "player.hpp"
 #include "plugin.hpp"
 #include "service.hpp"
+#include "preference_writer.hpp"
 #include "window.hpp"
 
 #include <XPLMDataAccess.h>
@@ -14,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstddef>
 #include <cstdio>
@@ -27,6 +30,8 @@
 #include <map>
 #include <optional>
 #include <thread>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -35,6 +40,7 @@ Locale ui;
 const char* default_model = "phonon-40m-en";
 constexpr int local_client = -100;
 using Clock = std::chrono::steady_clock;
+constexpr auto memory_sample_interval = std::chrono::seconds(2);
 constexpr auto card_flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY;
 constexpr ImVec4 primary_button{0.16f, 0.36f, 0.57f, 1.f};
 constexpr ImU32 status_green = IM_COL32(135, 211, 164, 255);
@@ -60,6 +66,13 @@ const char* model_key(const std::string& id) {
     if (id == "phonon-40m-en") return "model.en40";
     if (id == "phonon-40m-multilingual") return "model.multi";
     return "voice.model";
+}
+
+std::string engine_memory_text(std::optional<std::uint64_t> bytes) {
+    if (!bytes) return "—";
+    constexpr std::uint64_t bytes_per_mib = 1024 * 1024;
+    const auto mib = (*bytes + bytes_per_mib / 2) / bytes_per_mib;
+    return ui.format("engine.memory_value", {{"size", std::to_string(mib)}});
 }
 
 std::string local_time(std::chrono::system_clock::time_point point) {
@@ -104,6 +117,7 @@ const char* engine_failure_key(EngineFailure failure) {
 struct EnginePreferences {
     bool enabled = true;
     unsigned threads = 2;
+    unsigned synthesis_limit = 1;
     SynthesisTimeouts timeouts;
 };
 
@@ -119,6 +133,7 @@ EnginePreferences read_engine_preferences(const fs::path& path, unsigned availab
         result.enabled = saved->get<bool>();
     if (const auto saved = json.find("cpu_threads"); saved != json.end() && saved->is_number_unsigned())
         result.threads = static_cast<unsigned>(std::clamp(saved->get<std::uint64_t>(), std::uint64_t(1), std::uint64_t(available)));
+    if (json.contains("synthesis_limit") && json["synthesis_limit"] == 2) result.synthesis_limit = 2;
     const auto read_timeout = [&](const char* key, int& seconds) {
         const auto saved = json.find(key);
         if (saved == json.end() || !saved->is_number_unsigned()) return;
@@ -130,22 +145,11 @@ EnginePreferences read_engine_preferences(const fs::path& path, unsigned availab
     return result;
 }
 
-bool save_engine_preferences(const fs::path& path, EnginePreferences preferences) {
-    auto temporary = path;
-    temporary += ".tmp";
-    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-    file << Json{{"enabled", preferences.enabled},
-                 {"cpu_threads", preferences.threads},
-                 {"first_audio_timeout_seconds", preferences.timeouts.first_audio_seconds},
-                 {"audio_gap_timeout_seconds", preferences.timeouts.audio_gap_seconds}}.dump(2) << '\n';
-    file.close();
-    std::error_code error;
-    if (file) {
-        fs::rename(temporary, path, error);
-        if (!error) return true;
-    }
-    fs::remove(temporary, error);
-    return false;
+Json encode_engine_preferences(const EnginePreferences& preferences) {
+    return {{"enabled", preferences.enabled}, {"cpu_threads", preferences.threads},
+            {"synthesis_limit", preferences.synthesis_limit},
+            {"first_audio_timeout_seconds", preferences.timeouts.first_audio_seconds},
+            {"audio_gap_timeout_seconds", preferences.timeouts.audio_gap_seconds}};
 }
 
 void status_line(const char* label, ImU32 color) {
@@ -201,6 +205,169 @@ enum class LoadPolicy { FirstUse, Activation };
 enum class UnloadPolicy { AfterUse, Deactivation, Inactivity };
 constexpr int default_idle_minutes = 5;
 
+const char* unload_key(UnloadPolicy policy) {
+    switch (policy) {
+    case UnloadPolicy::AfterUse: return "after_use";
+    case UnloadPolicy::Deactivation: return "deactivation";
+    case UnloadPolicy::Inactivity: return "inactivity";
+    }
+    return "inactivity";
+}
+
+std::optional<std::chrono::milliseconds> idle_timeout(UnloadPolicy policy, int minutes) {
+    if (policy == UnloadPolicy::Deactivation) return std::nullopt;
+    if (policy == UnloadPolicy::AfterUse) return std::chrono::milliseconds(0);
+    return std::chrono::minutes(minutes);
+}
+
+struct GenerationDefaults {
+    float temperature = 0.3f;
+    std::uint64_t seed = 42;
+    float duration = 0.f;
+    int tokens = 50;
+    float gain = 0.f;
+
+    bool operator==(const GenerationDefaults& other) const {
+        return temperature == other.temperature && seed == other.seed && duration == other.duration &&
+            tokens == other.tokens && gain == other.gain;
+    }
+
+    void read(const Json& profile, std::string& invalid_setting) {
+        const auto read = [&](const char* name, auto& field, auto validate) {
+            if (const auto value = profile.find(name); value != profile.end()) {
+                if (validate(*value)) field = value->get<std::decay_t<decltype(field)>>();
+                else if (invalid_setting.empty()) invalid_setting = name;
+            }
+        };
+        const auto in_range = [](SynthesisRange<float> range) {
+            return [range](const Json& value) { return value.is_number() && range.contains(value.get<float>()); };
+        };
+        read("temperature", temperature, in_range(synthesis_limits::temperature));
+        read("seed", seed, [](const Json& value) { return value.is_number_unsigned(); });
+        read("duration_delta", duration, in_range(synthesis_limits::duration));
+        read("max_tokens_per_chunk", tokens, [](const Json& value) {
+            return value.is_number_integer() && value >= synthesis_limits::tokens.minimum &&
+                value <= synthesis_limits::tokens.maximum;
+        });
+        read("gain_db", gain, in_range(synthesis_limits::gain));
+    }
+};
+
+void wrapped_item_tooltip(const char* text) {
+    if (!ImGui::BeginItemTooltip()) return;
+    const float width = std::max(1.f, std::min(360.f, ImGui::GetIO().DisplaySize.x - 40.f));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
+    ImGui::TextUnformatted(text);
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
+
+struct SynthesisPreferences {
+    std::string model = default_model, language = "en", voice = "default";
+    std::string weight_format = "q8";
+    bool faa = false;
+    LoadPolicy load_policy = LoadPolicy::FirstUse;
+    UnloadPolicy unload_policy = UnloadPolicy::Inactivity;
+    UnloadPolicy secondary_unload = UnloadPolicy::AfterUse;
+    bool allow_secondary = false;
+    int idle_minutes = default_idle_minutes;
+    int secondary_idle_minutes = default_idle_minutes;
+    GenerationDefaults generation;
+
+    auto routing() const { return std::tie(model, weight_format, allow_secondary, secondary_unload, secondary_idle_minutes); }
+    auto selection() const { return std::tie(model, weight_format, language, voice, load_policy); }
+    auto primary_unload() const { return std::tie(unload_policy, idle_minutes); }
+
+    void read(const Json& saved, std::string& invalid_setting);
+
+    Json options() const {
+        return {{"model",model}, {"language",language}, {"voice",voice},
+                {"radio_profile",faa ? "faa" : "sera"}, {"temperature",generation.temperature},
+                {"seed",generation.seed}, {"duration_delta",generation.duration}, {"gain_db",generation.gain},
+                {"max_tokens_per_chunk",generation.tokens}};
+    }
+    Json serialize() const {
+        auto saved = options();
+        saved["model_load"] = load_policy == LoadPolicy::Activation ? "activation" : "first_use";
+        saved["model_unload"] = unload_key(unload_policy);
+        saved["model_idle_minutes"] = idle_minutes;
+        saved["weight_format"] = weight_format;
+        saved["allow_secondary_model"] = allow_secondary;
+        saved["secondary_unload"] = unload_key(secondary_unload);
+        saved["secondary_idle_minutes"] = secondary_idle_minutes;
+        return saved;
+    }
+};
+
+void SynthesisPreferences::read(const Json& saved, std::string& invalid_setting) {
+    const auto read = [&](const char* key, auto assign) {
+        if (const auto value = saved.find(key); value != saved.end() && !assign(*value)) {
+            if (invalid_setting.empty()) invalid_setting = key;
+        }
+    };
+    const auto load_string = [&](const char* key, std::string& setting) {
+        read(key, [&](const Json& value) {
+            if (!value.is_string()) return false;
+            setting = value.get<std::string>();
+            return true;
+        });
+    };
+    load_string("model", model);
+    load_string("language", language);
+    load_string("voice", voice);
+    read("radio_profile", [&](const Json& value) {
+        if (value != "sera" && value != "faa") return false;
+        faa = value == "faa";
+        return true;
+    });
+    read("model_load", [&](const Json& value) {
+        if (value != "first_use" && value != "activation") return false;
+        load_policy = value == "activation" ? LoadPolicy::Activation : LoadPolicy::FirstUse;
+        return true;
+    });
+    read("weight_format", [&](const Json& value) {
+        if (value != "q8" && value != "safetensors") return false;
+        weight_format = value.get<std::string>();
+        return true;
+    });
+    read("allow_secondary_model", [&](const Json& value) {
+        if (!value.is_boolean()) return false;
+        allow_secondary = value.get<bool>();
+        return true;
+    });
+    const auto read_unload = [&](const char* key, UnloadPolicy& policy) {
+        read(key, [&](const Json& value) {
+            for (const auto candidate : {UnloadPolicy::AfterUse, UnloadPolicy::Deactivation, UnloadPolicy::Inactivity}) {
+                if (value == unload_key(candidate)) {
+                    policy = candidate;
+                    return true;
+                }
+            }
+            return false;
+        });
+    };
+    read_unload("model_unload", unload_policy);
+    read_unload("secondary_unload", secondary_unload);
+    const auto read_minutes = [&](const char* key, int& minutes) {
+        read(key, [&](const Json& value) {
+            if (!value.is_number_integer() || value < 1 || value > 60) return false;
+            minutes = value.get<int>();
+            return true;
+        });
+    };
+    read_minutes("model_idle_minutes", idle_minutes);
+    read_minutes("secondary_idle_minutes", secondary_idle_minutes);
+    generation.read(saved, invalid_setting);
+}
+
+struct SettingsDraft {
+    std::string pending_model, pending_weight_format;
+    int idle_minutes_draft = default_idle_minutes;
+    int secondary_idle_draft = default_idle_minutes;
+    GenerationDefaults generation_draft;
+    SynthesisTimeouts timeout_draft;
+};
+
 class Provider : public std::enable_shared_from_this<Provider> {
 public:
     void enable();
@@ -215,15 +382,24 @@ private:
     void draw_engine_settings();
     void draw_models_folder(bool ready);
     void draw_model_settings(bool ready);
+    void draw_generation_settings(bool ready);
     void apply_unload_policy();
+    void apply_model_policy();
     void schedule_preload();
     void draw_test(bool ready);
     void draw_activity();
     void draw_diagnostic();
+    void request_interface_language(int selection);
     void apply_interface_language();
+    void apply_engine_preferences(const EnginePreferences& updated);
+    void apply_synthesis_preferences(const SynthesisPreferences& previous);
     void draw_listen(LocalAction action, bool ready);
     void start_local(LocalAction action);
-    std::unique_ptr<Service> service;
+    std::shared_ptr<PreferenceWriter> preference_writer;
+    std::unique_ptr<EnginePool> service;
+#ifdef _WIN32
+    std::unique_ptr<FolderPicker> folder_picker;
+#endif
     std::unique_ptr<Window> window;
     std::unique_ptr<Player> player;
     std::map<std::uint64_t, RequestActivity> owners;
@@ -237,22 +413,19 @@ private:
     fs::path locale_root, locale_preferences, engine_preferences_path;
     const unsigned available_threads = std::max(1u, std::thread::hardware_concurrency());
     EnginePreferences engine_preferences;
-    SynthesisTimeouts timeout_draft;
+    Clock::time_point next_memory_sample = Clock::time_point::min();
+    PreferenceWriter::Revision engine_write = 0;
     bool engine_preferences_failed = false;
     int xplane_version = 0, sdk_version = 0;
     int interface_language = 0, requested_language = 0;
     bool language_save_failed = false;
-    std::string model = default_model, language = "en", voice = "default";
-    std::string pending_model;
+    PreferenceWriter::Revision language_write = 0;
+    SynthesisPreferences synthesis;
+    SettingsDraft draft;
     std::string search, prepared, info, voice_info;
-    std::string folder_draft, folder_feedback;
+    std::string folder_draft, folder_feedback, invalid_setting;
     std::string text = "Maintain {speed:300} knots. Contact tower on {frequency:118.050}.";
     bool profile_loaded = false, accepting = false;
-    bool faa = false;
-    LoadPolicy load_policy = LoadPolicy::FirstUse;
-    UnloadPolicy unload_policy = UnloadPolicy::Inactivity;
-    int idle_minutes = default_idle_minutes;
-    int idle_minutes_draft = default_idle_minutes;
     Json catalog_cache;
     std::uint64_t catalog_revision = 0;
     std::uint64_t local_request = 0;
@@ -260,21 +433,9 @@ private:
     bool cancelling_preview = false;
     int test_profile = XSPEAK_DEFAULT_RADIO_PROFILE, activity_filter = 0;
 
-    Json options() const {
-        return {{"model",model}, {"language",language}, {"voice",voice},
-                {"radio_profile",faa ? "faa" : "sera"}};
-    }
-    Json settings() const {
-        auto saved = options();
-        saved["model_load"] = load_policy == LoadPolicy::Activation ? "activation" : "first_use";
-        saved["model_unload"] = unload_policy == UnloadPolicy::AfterUse ? "after_use" :
-            unload_policy == UnloadPolicy::Deactivation ? "deactivation" : "inactivity";
-        saved["model_idle_minutes"] = idle_minutes;
-        return saved;
-    }
     const SpokenLanguage& selected_language() const {
         const auto found = std::find_if(std::begin(languages), std::end(languages),
-            [&](const auto& value) { return language == value.code; });
+            [&](const auto& value) { return synthesis.language == value.code; });
         return found == std::end(languages) ? languages[0] : *found;
     }
     static float tick(float, float, int, void* ref) {
@@ -284,7 +445,11 @@ private:
         }
         return -1.f;
     }
-    static void menu_click(void* ref, void*) { static_cast<Provider*>(ref)->window->show("X-Speech Speak"); }
+    static void menu_click(void* ref, void*) {
+        auto& provider = *static_cast<Provider*>(ref);
+        if (!provider.window->visible()) provider.next_memory_sample = Clock::time_point::min();
+        provider.window->show("X-Speech Speak");
+    }
 };
 
 std::shared_ptr<Provider> provider;
@@ -310,12 +475,16 @@ void Provider::enable() {
     auto preferences = fs::u8path(prefs).parent_path() / "X-Speech-Speak.json";
     engine_preferences_path = preferences.parent_path() / "X-Speech-Speak-engine.json";
     engine_preferences = read_engine_preferences(engine_preferences_path, available_threads);
-    timeout_draft = engine_preferences.timeouts;
+    draft.timeout_draft = engine_preferences.timeouts;
     XPLMHostApplicationID host{};
     XPLMGetVersions(&xplane_version, &sdk_version, &host);
-    service = std::make_unique<Service>(std::move(executable), std::move(models), preferences,
-        Service::default_idle_timeout, ui.engine_strings(),
-        engine_preferences.enabled ? EngineMode::Enabled : EngineMode::Disabled, engine_preferences.threads);
+    preference_writer = std::make_shared<PreferenceWriter>();
+#ifdef _WIN32
+    folder_picker = std::make_unique<FolderPicker>(executable);
+#endif
+    service = std::make_unique<EnginePool>(std::move(executable), std::move(models), preferences, ui.engine_strings(),
+        engine_preferences.enabled ? EngineMode::Enabled : EngineMode::Disabled, engine_preferences.threads,
+        engine_preferences.synthesis_limit, preference_writer);
     service->set_synthesis_timeouts(engine_preferences.timeouts);
     accepting = true;
     menu_item = XPLMAppendMenuItem(XPLMFindPluginsMenu(), "X-Speech Speak", nullptr, 0);
@@ -335,7 +504,11 @@ void Provider::disable() {
         XPLMSendMessageToPlugin(entry.second.client, XSPEAK_MESSAGE_EVENT, &update);
     }
     owners.clear();
+#ifdef _WIN32
+    folder_picker.reset();
+#endif
     service.reset();
+    preference_writer.reset();
     player.reset();
     window.reset();
 }
@@ -345,7 +518,7 @@ void Provider::request(XPLMPluginID client, XSpeakRequest& input) {
     load_profile();
     if (!profile_loaded && input.operation == XSPEAK_SPEAK) { input.status = XSPEAK_UNAVAILABLE; return; }
     const auto accepted = Clock::now();
-    const auto status = service->request(client, input, options());
+    const auto status = service->request(client, input, synthesis.options());
     input.status = status;
     if (status == XSPEAK_OK && input.operation == XSPEAK_CANCEL) {
         const auto it = owners.find(input.request_id);
@@ -366,23 +539,10 @@ void Provider::load_profile() {
     if (!profile_loaded) {
         const auto saved = service->profile();
         if (saved.is_object()) {
-            const auto load_string = [&](const char* key, std::string& setting) {
-                const auto value = saved.find(key);
-                if (value != saved.end() && value->is_string()) setting = value->get<std::string>();
-            };
-            load_string("model", model);
-            load_string("language", language);
-            load_string("voice", voice);
-            faa = saved.contains("radio_profile") && saved["radio_profile"] == "faa";
-            if (saved.contains("model_load") && saved["model_load"] == "activation")
-                load_policy = LoadPolicy::Activation;
-            if (const auto value = saved.find("model_unload"); value != saved.end()) {
-                if (*value == "after_use") unload_policy = UnloadPolicy::AfterUse;
-                if (*value == "deactivation") unload_policy = UnloadPolicy::Deactivation;
-            }
-            if (const auto value = saved.find("model_idle_minutes"); value != saved.end() &&
-                value->is_number_integer() && *value >= 1 && *value <= 60)
-                idle_minutes = idle_minutes_draft = value->get<int>();
+            synthesis.read(saved, invalid_setting);
+            draft.idle_minutes_draft = synthesis.idle_minutes;
+            draft.secondary_idle_draft = synthesis.secondary_idle_minutes;
+            draft.generation_draft = synthesis.generation;
         }
         profile_loaded = true;
         apply_unload_policy();
@@ -390,67 +550,106 @@ void Provider::load_profile() {
     const auto revision = service->catalog_revision();
     if (!profile_loaded || revision == catalog_revision) return;
     catalog_revision = revision;
-    catalog_cache = service->catalog();
+    catalog_cache = service->installed_catalog();
     folder_draft = service->models_folder().path;
     window->include_glyphs(folder_draft);
     folder_feedback.clear();
-    const auto previous = options();
+    const auto previous = synthesis.options();
     const auto& models = catalog_cache.at("models");
-    const auto available = [](const Json& entry) { return entry.value("available", false); };
-    if (!pending_model.empty() && std::none_of(models.begin(), models.end(), [&](const Json& entry) {
-        return available(entry) && entry.value("id", "") == pending_model;
-    })) pending_model.clear();
+    const auto available = [&](const Json& entry) { return model_has_format(entry, synthesis.weight_format); };
+    if (!draft.pending_model.empty() && std::none_of(models.begin(), models.end(), [&](const Json& entry) {
+        return available(entry) && entry.value("id", "") == draft.pending_model;
+    })) draft.pending_model.clear();
     auto selected = std::find_if(models.begin(), models.end(), [&](const Json& entry) {
-        return available(entry) && entry.value("id", "") == model;
+        return available(entry) && entry.value("id", "") == synthesis.model;
     });
     if (selected == models.end()) {
         selected = std::find_if(models.begin(), models.end(), available);
         if (selected != models.end()) {
-            model = selected->at("id").get<std::string>();
-            language = "en";
-            voice = "default";
+            synthesis.model = selected->at("id").get<std::string>();
+            synthesis.language = "en";
+            synthesis.voice = "default";
         }
     }
     if (selected != models.end()) {
         const auto& supported = selected->at("languages");
-        if (std::find(supported.begin(), supported.end(), language) == supported.end()) {
-            language = "en";
-            voice = "default";
+        if (std::find(supported.begin(), supported.end(), synthesis.language) == supported.end()) {
+            synthesis.language = "en";
+            synthesis.voice = "default";
         }
     }
-    if (voice != "default") {
+    if (selected != models.end() && synthesis.voice != "default") {
         const auto& voices = catalog_cache.at("voices");
         if (std::none_of(voices.begin(), voices.end(), [&](const Json& entry) {
-            return entry.value("voice_id", "") == voice && entry.value("language", "") == language;
-        })) voice = "default";
+            return entry.value("voice_id", "") == synthesis.voice && entry.value("language", "") == synthesis.language;
+        })) synthesis.voice = "default";
     }
-    if (previous != options()) service->save_profile(settings());
+    if (previous != synthesis.options()) service->save_profile(synthesis.serialize());
+    apply_model_policy();
     schedule_preload();
 }
 
 void Provider::apply_unload_policy() {
-    switch (unload_policy) {
-    case UnloadPolicy::AfterUse: service->set_idle_timeout(std::chrono::milliseconds(0)); break;
-    case UnloadPolicy::Deactivation: service->set_idle_timeout(std::nullopt); break;
-    case UnloadPolicy::Inactivity: service->set_idle_timeout(std::chrono::minutes(idle_minutes)); break;
-    }
+    service->set_idle_timeout(idle_timeout(synthesis.unload_policy, synthesis.idle_minutes));
+}
+
+void Provider::apply_model_policy() {
+    service->set_model_policy({synthesis.model, synthesis.weight_format, synthesis.allow_secondary, idle_timeout(synthesis.secondary_unload, synthesis.secondary_idle_minutes)});
 }
 
 void Provider::schedule_preload() {
     const auto& models = catalog_cache.at("models");
     const bool available = std::any_of(models.begin(), models.end(), [&](const auto& entry) {
-        return entry.value("available", false) && entry.value("id", "") == model;
+        return model_has_format(entry, synthesis.weight_format) && entry.value("id", "") == synthesis.model;
     });
-    service->schedule_preload(load_policy == LoadPolicy::Activation && available ? options() : Json());
+    service->schedule_preload(synthesis.load_policy == LoadPolicy::Activation && available ? synthesis.options() : Json());
+}
+
+void Provider::apply_engine_preferences(const EnginePreferences& updated) {
+    if (updated.enabled != engine_preferences.enabled &&
+        !service->set_engine_mode(updated.enabled ? EngineMode::Enabled : EngineMode::Disabled)) return;
+    if (updated.threads != engine_preferences.threads) service->set_engine_threads(updated.threads);
+    if (updated.synthesis_limit != engine_preferences.synthesis_limit) service->set_synthesis_limit(updated.synthesis_limit);
+    if (updated.timeouts.first_audio_seconds != engine_preferences.timeouts.first_audio_seconds ||
+        updated.timeouts.audio_gap_seconds != engine_preferences.timeouts.audio_gap_seconds)
+        service->set_synthesis_timeouts(updated.timeouts);
+    engine_preferences = updated;
+    engine_write = preference_writer->write(engine_preferences_path, encode_engine_preferences(updated));
+}
+
+void Provider::apply_synthesis_preferences(const SynthesisPreferences& previous) {
+    const bool route_changed = synthesis.routing() != previous.routing();
+    const bool selection_changed = synthesis.selection() != previous.selection();
+    const bool unload_changed = synthesis.primary_unload() != previous.primary_unload();
+    if (!profile_loaded || !(route_changed || selection_changed || unload_changed ||
+        synthesis.faa != previous.faa || !(synthesis.generation == previous.generation))) return;
+    if (unload_changed) apply_unload_policy();
+    if (route_changed) apply_model_policy();
+    if (selection_changed) schedule_preload();
+    prepared.clear();
+    info.clear();
+    voice_info.clear();
+    invalid_setting.clear();
+    service->save_profile(synthesis.serialize());
+}
+
+void Provider::request_interface_language(int selection) {
+    language_write = preference_writer->write(locale_preferences,
+        {{"interface_language", interface_languages.at(selection)}});
+    requested_language = selection;
 }
 
 void Provider::apply_interface_language() {
-    if (requested_language == interface_language) return;
-    language_save_failed = !save_interface_language(locale_preferences, requested_language);
-    if (language_save_failed) {
+    if (!language_write) return;
+    const auto result = preference_writer->result(locale_preferences);
+    if (result.revision != language_write) return;
+    language_write = 0;
+    language_save_failed = !result.saved;
+    if (!result.saved) {
         requested_language = interface_language;
         return;
     }
+    if (requested_language == interface_language) return;
     interface_language = requested_language;
     window->load_locale(ui, locale_root, interface_language);
     service->set_ui_strings(ui.engine_strings());
@@ -465,14 +664,38 @@ void Provider::apply_interface_language() {
 
 void Provider::poll() {
     apply_interface_language();
+    if (engine_write) {
+        const auto result = preference_writer->result(engine_preferences_path);
+        if (result.revision == engine_write) {
+            engine_preferences_failed = !result.saved;
+            engine_write = 0;
+        }
+    }
     load_profile();
+#ifdef _WIN32
+    if (auto selection = folder_picker->take()) {
+        folder_feedback = std::move(selection->error);
+        if (!selection->path.empty()) {
+            folder_draft = std::move(selection->path);
+            window->include_glyphs(folder_draft);
+            if (folder_draft != service->models_folder().path) folder_feedback = ui.text("folder.selected");
+        }
+    }
+#endif
     for (auto it = owners.begin(); it != owners.end();) {
         if (XPLMIsPluginEnabled(it->second.client)) { ++it; continue; }
         service->cancel(it->second.client, it->first);
         it = owners.erase(it);
     }
-    for (const auto& event : service->drain()) {
-        if (!accepting) break;
+    service->advance();
+    const auto deadline = Clock::now() + std::chrono::milliseconds(2);
+    constexpr unsigned events_per_frame = 8;
+    bool finished = false;
+    for (unsigned count = 0; accepting && count < events_per_frame && (count == 0 || Clock::now() < deadline); ++count) {
+        const auto pending_event = service->next_event();
+        if (!pending_event) break;
+        const auto& event = *pending_event;
+        finished |= event.kind == XSPEAK_DONE || event.kind == preview_event;
         if (event.client == local_client) {
             if (event.id != local_request) continue;
             auto& feedback = local_action == LocalAction::Voice ? voice_info : info;
@@ -516,12 +739,13 @@ void Provider::poll() {
         }
         XPLMSendMessageToPlugin(event.client, XSPEAK_MESSAGE_EVENT, const_cast<XSpeakEvent*>(&update));
     }
+    if (accepting && finished) service->advance();
 }
 
 void Provider::start_local(LocalAction action) {
     const bool voice_preview = action == LocalAction::Voice;
     const bool prepare_only = action == LocalAction::Pronunciation;
-    auto selected = options();
+    auto selected = synthesis.options();
     if (!voice_preview && test_profile != XSPEAK_DEFAULT_RADIO_PROFILE)
         selected["radio_profile"] = test_profile == XSPEAK_FAA ? "faa" : "sera";
     auto& feedback = voice_preview ? voice_info : info;
@@ -584,9 +808,16 @@ void Provider::draw_models_folder(bool ready) {
         ImGui::BeginDisabled(folder_draft.empty() || folder_draft == folder.path);
         if (ImGui::Button(ui.label("folder.apply"))) change(ModelsAction::Apply);
         ImGui::EndDisabled();
+        ImGui::EndDisabled();
 #ifdef _WIN32
-        if (next_action_button(ui.label("folder.browse"))) change(ModelsAction::Browse);
+        ImGui::BeginDisabled(folder.pending || folder_picker->pending());
+        if (next_action_button(ui.label("folder.browse"))) {
+            folder_feedback.clear();
+            folder_picker->open(ui.engine_strings());
+        }
+        ImGui::EndDisabled();
 #endif
+        ImGui::BeginDisabled(controls_disabled);
         if (next_action_button(ui.label("folder.rescan"))) change(ModelsAction::Rescan);
         if (next_action_button(ui.label("folder.reset"))) change(ModelsAction::Default);
         ImGui::EndDisabled();
@@ -603,6 +834,8 @@ void Provider::draw_models_folder(bool ready) {
 }
 
 void Provider::draw_engine_settings() {
+    auto updated = engine_preferences;
+    bool edited = false;
     if (ImGui::BeginChild("engine-settings", {}, card_flags)) {
         const auto engine = service->engine_status();
         const bool enabled = engine.mode != EngineMode::Disabled;
@@ -617,10 +850,9 @@ void Provider::draw_engine_settings() {
         const bool idle = !local_request && !player->playing() && owners.empty();
         ImGui::BeginDisabled(!idle || !engine.can_change_mode);
         bool requested = enabled;
-        if (ImGui::Checkbox(ui.label("engine.enabled"), &requested) &&
-            service->set_engine_mode(requested ? EngineMode::Enabled : EngineMode::Disabled)) {
-            engine_preferences.enabled = requested;
-            engine_preferences_failed = !save_engine_preferences(engine_preferences_path, engine_preferences);
+        if (ImGui::Checkbox(ui.label("engine.enabled"), &requested)) {
+            updated.enabled = requested;
+            edited = true;
         }
         ImGui::BeginDisabled(!enabled);
         if (next_action_button(ui.label(suspended ? "engine.resume" : "engine.suspend")))
@@ -632,15 +864,18 @@ void Provider::draw_engine_settings() {
         ImGui::EndDisabled();
 
         ImGui::BeginDisabled(!enabled || suspended || engine.restarting || !idle);
+        const bool columns = ImGui::GetContentRegionAvail().x >= 430.f &&
+            ImGui::BeginTable("engine-limits", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame);
+        if (columns) ImGui::TableNextColumn();
         ImGui::TextUnformatted(ui.text("engine.threads"));
         ImGui::SetNextItemWidth(180.f);
         const auto threads_label = std::to_string(engine_preferences.threads);
         if (ImGui::BeginCombo("##cpu-threads", threads_label.c_str())) {
             for (unsigned threads = 1; threads <= available_threads; ++threads) {
-                if (ImGui::Selectable(std::to_string(threads).c_str(), threads == engine_preferences.threads)) {
-                    engine_preferences.threads = threads;
-                    service->set_engine_threads(threads);
-                    engine_preferences_failed = !save_engine_preferences(engine_preferences_path, engine_preferences);
+                if (ImGui::Selectable(std::to_string(threads).c_str(), threads == engine_preferences.threads) &&
+                    threads != engine_preferences.threads) {
+                    updated.threads = threads;
+                    edited = true;
                 }
             }
             ImGui::EndCombo();
@@ -648,7 +883,27 @@ void Provider::draw_engine_settings() {
         const auto available = ui.format("engine.threads_available", {{"count", std::to_string(available_threads)}});
         same_line_if_fits(ImGui::CalcTextSize(available.c_str()).x);
         ImGui::TextWrapped("%s", available.c_str());
-        ImGui::TextWrapped("%s", ui.text("engine.threads_hint"));
+        if (columns) ImGui::TableNextColumn();
+        ImGui::TextUnformatted(ui.text("engine.synthesis_limit"));
+        const char* limits[] = {"1", "2"};
+        int limit = static_cast<int>(engine_preferences.synthesis_limit) - 1;
+        ImGui::SetNextItemWidth(180.f);
+        if (ImGui::Combo("##synthesis-limit", &limit, limits, IM_ARRAYSIZE(limits))) {
+            updated.synthesis_limit = static_cast<unsigned>(limit + 1);
+            edited = true;
+        }
+        if (columns) ImGui::EndTable();
+        const auto requested_limit = std::min(engine_preferences.synthesis_limit, engine_preferences.threads);
+        ImGui::TextWrapped("%s", ui.text(requested_limit < engine_preferences.synthesis_limit ?
+            "engine.parallel_single_thread" : "engine.parallel_budget"));
+        if (engine.ready && !engine.sleeping && (engine.threads != engine_preferences.threads ||
+            engine.synthesis_limit != requested_limit)) {
+            ImGui::PushStyleColor(ImGuiCol_Text, status_amber);
+            ImGui::TextWrapped("%s", ui.text("engine.restart_hint"));
+            ImGui::PopStyleColor();
+        } else {
+            ImGui::TextWrapped("%s", ui.text("engine.threads_hint"));
+        }
         ImGui::EndDisabled();
         ImGui::BeginDisabled(!enabled || suspended || engine.restarting);
         struct TimeoutField {
@@ -659,9 +914,9 @@ void Provider::draw_engine_settings() {
         };
         const TimeoutField fields[] = {
             {ui.text("engine.first_audio_timeout"), "##first-audio-timeout",
-                timeout_draft.first_audio_seconds, engine_preferences.timeouts.first_audio_seconds},
+                draft.timeout_draft.first_audio_seconds, updated.timeouts.first_audio_seconds},
             {ui.text("engine.audio_gap_timeout"), "##audio-gap-timeout",
-                timeout_draft.audio_gap_seconds, engine_preferences.timeouts.audio_gap_seconds}
+                draft.timeout_draft.audio_gap_seconds, updated.timeouts.audio_gap_seconds}
         };
         bool timeouts_changed = false;
         const auto draw_timeout = [&](const TimeoutField& field) {
@@ -695,15 +950,14 @@ void Provider::draw_engine_settings() {
                 draw_timeout(field);
             }
         }
-        if (timeouts_changed) {
-            service->set_synthesis_timeouts(engine_preferences.timeouts);
-            engine_preferences_failed = !save_engine_preferences(engine_preferences_path, engine_preferences);
-        }
+        edited |= timeouts_changed;
         ImGui::TextWrapped("%s", ui.text("engine.timeout_hint"));
         ImGui::EndDisabled();
+        ImGui::TextWrapped("%s · %s", ui.text("engine.memory"), engine_memory_text(engine.resident_bytes).c_str());
         if (engine_preferences_failed) ImGui::TextWrapped("%s", ui.text("error.preferences"));
     }
     ImGui::EndChild();
+    if (edited) apply_engine_preferences(updated);
 }
 
 void Provider::draw_model_settings(bool ready) {
@@ -716,38 +970,58 @@ void Provider::draw_model_settings(bool ready) {
         status_heading(*window, ui.text("models.title"), label.c_str(), status.state == ModelState::Loading ?
             status_amber : loaded ? status_green : status_gray);
         ImGui::BeginDisabled(!ready || local_request || player->playing());
+        const bool columns = room >= 430.f &&
+            ImGui::BeginTable("model-selection", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame);
+        const auto& format = draft.pending_weight_format.empty() ? synthesis.weight_format : draft.pending_weight_format;
+        if (columns) ImGui::TableNextColumn();
         ImGui::TextUnformatted(ui.text("voice.model"));
         ImGui::SetNextItemWidth(-1);
         if (catalog_cache.is_object()) {
-            const auto& candidate = pending_model.empty() ? model : pending_model;
+            const auto& candidate = draft.pending_model.empty() ? synthesis.model : draft.pending_model;
             const auto& models = catalog_cache.at("models");
             if (ImGui::BeginCombo("##model", ui.text(model_key(candidate)))) {
                 for (const auto& entry : models) {
-                    if (!entry.value("available", false)) continue;
+                    if (!model_has_format(entry, format)) continue;
                     const auto id = entry.value("id", "");
                     if (ImGui::Selectable(ui.label(model_key(id)), id == candidate))
-                        pending_model = id == model ? std::string{} : id;
+                        draft.pending_model = id == synthesis.model ? std::string{} : id;
                 }
                 ImGui::EndCombo();
             }
-            if (!pending_model.empty()) {
-                const auto selected = std::find_if(models.begin(), models.end(), [&](const Json& entry) {
-                    return entry.value("available", false) && entry.value("id", "") == pending_model;
-                });
-                ImGui::BeginDisabled(selected == models.end() || service->busy() || !owners.empty());
-                ImGui::PushStyleColor(ImGuiCol_Button, primary_button);
-                if (ImGui::Button(ui.label("models.use")) && selected != models.end()) {
-                    model = std::exchange(pending_model, {});
-                    const auto& supported = selected->at("languages");
-                    if (std::find(supported.begin(), supported.end(), language) == supported.end()) {
-                        language = "en";
-                        voice = "default";
-                    }
-                }
-                ImGui::PopStyleColor();
-                ImGui::EndDisabled();
-            }
         } else if (ImGui::BeginCombo("##model", "—")) ImGui::EndCombo();
+        if (columns) ImGui::TableNextColumn();
+        ImGui::TextUnformatted(ui.text("models.weight_format"));
+        ImGui::SetNextItemWidth(-1);
+        const char* formats[] = {"Q8", "F32"};
+        int format_index = format == "q8" ? 0 : 1;
+        if (ImGui::Combo("##weight-format", &format_index, formats, IM_ARRAYSIZE(formats))) {
+            const std::string requested = format_index == 0 ? "q8" : "safetensors";
+            draft.pending_weight_format = requested == synthesis.weight_format ? std::string{} : requested;
+        }
+        if (columns) ImGui::EndTable();
+        if (catalog_cache.is_object() && (!draft.pending_model.empty() || !draft.pending_weight_format.empty())) {
+            const auto& candidate = draft.pending_model.empty() ? synthesis.model : draft.pending_model;
+            const auto& pending_format = draft.pending_weight_format.empty() ? synthesis.weight_format : draft.pending_weight_format;
+            const auto& models = catalog_cache.at("models");
+            const auto selected = std::find_if(models.begin(), models.end(), [&](const Json& entry) {
+                return model_has_format(entry, pending_format) && entry.value("id", "") == candidate;
+            });
+            ImGui::BeginDisabled(selected == models.end() || service->busy() || !owners.empty());
+            ImGui::PushStyleColor(ImGuiCol_Button, primary_button);
+            if (ImGui::Button(ui.label(draft.pending_model.empty() ? "models.apply_format" : "models.use")) &&
+                selected != models.end()) {
+                if (!draft.pending_model.empty()) synthesis.model = std::exchange(draft.pending_model, {});
+                if (!draft.pending_weight_format.empty()) synthesis.weight_format = std::exchange(draft.pending_weight_format, {});
+                const auto& supported = selected->at("languages");
+                if (std::find(supported.begin(), supported.end(), synthesis.language) == supported.end()) {
+                    synthesis.language = "en";
+                    synthesis.voice = "default";
+                }
+            }
+            ImGui::PopStyleColor();
+            ImGui::EndDisabled();
+            if (selected == models.end()) ImGui::TextWrapped("%s", ui.text("models.format_unavailable"));
+        }
 
         const auto load_labels = std::array{ui.text("models.first_use"), ui.text("models.activation")};
         const auto unload_labels = std::array{ui.text("models.after_use"), ui.text("models.deactivation"),
@@ -761,23 +1035,93 @@ void Provider::draw_model_settings(bool ready) {
             ImGui::SameLine(right);
             ImGui::TextUnformatted(ui.text("models.unload"));
         }
-        int load = static_cast<int>(load_policy), unload = static_cast<int>(unload_policy);
+        int load = static_cast<int>(synthesis.load_policy), unload = static_cast<int>(synthesis.unload_policy);
         ImGui::SetNextItemWidth(two_columns ? column : -1);
         if (ImGui::Combo("##load-model", &load, load_labels.data(), int(load_labels.size())))
-            load_policy = static_cast<LoadPolicy>(load);
+            synthesis.load_policy = static_cast<LoadPolicy>(load);
         if (two_columns) ImGui::SameLine(right);
         else ImGui::TextUnformatted(ui.text("models.unload"));
         ImGui::SetNextItemWidth(-1);
         if (ImGui::Combo("##unload-model", &unload, unload_labels.data(), int(unload_labels.size())))
-            unload_policy = static_cast<UnloadPolicy>(unload);
-        if (unload_policy == UnloadPolicy::Inactivity) {
+            synthesis.unload_policy = static_cast<UnloadPolicy>(unload);
+        if (synthesis.unload_policy == UnloadPolicy::Inactivity) {
             ImGui::TextUnformatted(ui.text("models.idle_minutes"));
             ImGui::SetNextItemWidth(-1);
-            ImGui::SliderInt("##model-idle-minutes", &idle_minutes_draft, 1, 60);
-            if (ImGui::IsItemDeactivatedAfterEdit()) idle_minutes = idle_minutes_draft;
+            ImGui::SliderInt("##model-idle-minutes", &draft.idle_minutes_draft, 1, 60);
+            if (ImGui::IsItemDeactivatedAfterEdit()) synthesis.idle_minutes = draft.idle_minutes_draft;
+        }
+        ImGui::BeginDisabled(service->busy() || !owners.empty());
+        ImGui::Checkbox(ui.label("models.allow_secondary"), &synthesis.allow_secondary);
+        ImGui::EndDisabled();
+        ImGui::TextWrapped("%s", ui.text("models.secondary_hint"));
+        ImGui::BeginDisabled(!synthesis.allow_secondary);
+        const auto secondary_labels = std::array{ui.text("models.after_use"), ui.text("models.secondary_deactivation"),
+                                                ui.text("models.inactivity")};
+        int secondary = static_cast<int>(synthesis.secondary_unload);
+        ImGui::TextUnformatted(ui.text("models.secondary_unload"));
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::Combo("##secondary-unload", &secondary, secondary_labels.data(), int(secondary_labels.size())))
+            synthesis.secondary_unload = static_cast<UnloadPolicy>(secondary);
+        if (synthesis.allow_secondary && synthesis.secondary_unload == UnloadPolicy::Inactivity) {
+            ImGui::TextUnformatted(ui.text("models.idle_minutes"));
+            ImGui::SetNextItemWidth(-1);
+            ImGui::SliderInt("##secondary-idle-minutes", &draft.secondary_idle_draft, 1, 60);
+            if (ImGui::IsItemDeactivatedAfterEdit()) synthesis.secondary_idle_minutes = draft.secondary_idle_draft;
         }
         ImGui::EndDisabled();
+        ImGui::EndDisabled();
         if (!status.error.empty()) ImGui::TextWrapped("%s", status.error.c_str());
+    }
+    ImGui::EndChild();
+}
+
+void Provider::draw_generation_settings(bool ready) {
+    if (ImGui::BeginChild("generation-settings", {}, card_flags)) {
+        window->section_heading(ui.text("generation.title"));
+        ImGui::TextWrapped("%s", ui.text("generation.defaults_hint"));
+        ImGui::BeginDisabled(!ready);
+        const bool columns = ImGui::GetContentRegionAvail().x >= 430.f &&
+            ImGui::BeginTable("generation-options", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame);
+        const auto field = [&](const char* label) {
+            if (columns) ImGui::TableNextColumn();
+            ImGui::TextUnformatted(ui.text(label));
+            ImGui::SetNextItemWidth(180.f);
+        };
+        const auto draw_float = [&](const char* label, const char* id, const char* help,
+                                    float& saved, float& draft, SynthesisRange<float> range) {
+            field(label);
+            ImGui::InputFloat(id, &draft, 0.f, 0.f, "%.3f");
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                if (range.contains(draft)) saved = draft;
+                else draft = saved;
+            }
+            wrapped_item_tooltip(ui.text(help));
+        };
+        draw_float("generation.temperature", "##temperature", "generation.temperature_hint",
+                   synthesis.generation.temperature, draft.generation_draft.temperature, synthesis_limits::temperature);
+        field("generation.seed");
+        ImGui::InputScalar("##seed", ImGuiDataType_U64, &draft.generation_draft.seed);
+        if (ImGui::IsItemDeactivatedAfterEdit()) synthesis.generation.seed = draft.generation_draft.seed;
+        wrapped_item_tooltip(ui.text("generation.seed_hint"));
+        draw_float("generation.duration", "##duration", "generation.duration_hint",
+                   synthesis.generation.duration, draft.generation_draft.duration, synthesis_limits::duration);
+        field("generation.tokens");
+        ImGui::InputInt("##max-tokens", &draft.generation_draft.tokens, 0);
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            if (synthesis_limits::tokens.contains(draft.generation_draft.tokens))
+                synthesis.generation.tokens = draft.generation_draft.tokens;
+            else draft.generation_draft.tokens = synthesis.generation.tokens;
+        }
+        wrapped_item_tooltip(ui.text("generation.tokens_hint"));
+        draw_float("generation.gain", "##gain", "generation.gain_hint",
+                   synthesis.generation.gain, draft.generation_draft.gain, synthesis_limits::gain);
+        field("generation.guidance");
+        int guidance = 1;
+        ImGui::InputInt("##guidance", &guidance, 0, 0, ImGuiInputTextFlags_ReadOnly);
+        wrapped_item_tooltip(ui.text("generation.guidance_hint"));
+        if (columns) ImGui::EndTable();
+        if (ImGui::Button(ui.label("generation.reset"))) synthesis.generation = draft.generation_draft = GenerationDefaults{};
+        ImGui::EndDisabled();
     }
     ImGui::EndChild();
 }
@@ -785,46 +1129,46 @@ void Provider::draw_model_settings(bool ready) {
 void Provider::draw_settings(bool ready) {
     draw_engine_settings();
     ready = ready && service->ready();
-    const auto original = settings();
+    const auto previous = synthesis;
     draw_model_settings(ready);
     draw_models_folder(ready);
     if (ImGui::BeginChild("voice-settings", {}, card_flags)) {
         window->section_heading(ui.text("voice.title"));
         ImGui::BeginDisabled(!ready || local_request || player->playing());
         if (catalog_cache.is_object()) {
-            ImGui::BeginDisabled(model != "phonon-40m-multilingual");
+            ImGui::BeginDisabled(synthesis.model != "phonon-40m-multilingual");
             if (ImGui::BeginCombo(ui.label("voice.language"), ui.text(selected_language().name))) {
                 for (const auto& item : languages) {
-                    if (ImGui::Selectable(ui.label(item.name), language == item.code) && language != item.code) {
-                        language = item.code;
-                        voice = "default";
+                    if (ImGui::Selectable(ui.label(item.name), synthesis.language == item.code) && synthesis.language != item.code) {
+                        synthesis.language = item.code;
+                        synthesis.voice = "default";
                     }
                 }
                 ImGui::EndCombo();
             }
             ImGui::EndDisabled();
             const auto& voices = catalog_cache.at("voices");
-            const auto selected = voice == "default" ? voices.end() :
+            const auto selected = synthesis.voice == "default" ? voices.end() :
                 std::find_if(voices.begin(), voices.end(), [&](const auto& entry) {
-                    return entry.value("voice_id", "") == voice;
+                    return entry.value("voice_id", "") == synthesis.voice;
                 });
             const std::string current_voice_name = selected == voices.end() ?
                 ui.text("voice.default") : selected->value("name", "");
             if (ImGui::BeginCombo(ui.label("voice.selection"), current_voice_name.c_str())) {
                 window->edit_text("##voice-search", search, 0, ui.text("voice.search"));
-                if (ImGui::Selectable(ui.label("voice.default"), voice == "default")) voice = "default";
+                if (ImGui::Selectable(ui.label("voice.default"), synthesis.voice == "default")) synthesis.voice = "default";
                 auto folded = [](std::string value) {
                     for (auto& ch : value) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
                     return value;
                 };
                 const auto query = folded(search);
                 for (const auto& entry : voices) {
-                    if (entry.value("language", "") != language) continue;
+                    if (entry.value("language", "") != synthesis.language) continue;
                     const auto name = entry.value("name", "") + " (" + entry.value("locale", "") + ")";
                     const auto id = entry.value("voice_id", "");
                     if (folded(name).find(query) == std::string::npos && folded(id).find(query) == std::string::npos)
                         continue;
-                    if (ImGui::Selectable((name + "###" + id).c_str(), id == voice)) voice = id;
+                    if (ImGui::Selectable((name + "###" + id).c_str(), id == synthesis.voice)) synthesis.voice = id;
                 }
                 ImGui::EndCombo();
             }
@@ -838,46 +1182,41 @@ void Provider::draw_settings(bool ready) {
     }
     ImGui::EndChild();
 
+    draw_generation_settings(ready);
     if (ImGui::BeginChild("radio-settings", {}, card_flags)) {
         window->section_heading(ui.text("radio.default"));
         ImGui::BeginDisabled(!ready || local_request);
-        if (ImGui::RadioButton(ui.label("radio.sera"), !faa)) faa = false;
+        if (ImGui::RadioButton(ui.label("radio.sera"), !synthesis.faa)) synthesis.faa = false;
         ImGui::SameLine();
-        if (ImGui::RadioButton(ui.label("radio.faa"), faa)) faa = true;
+        if (ImGui::RadioButton(ui.label("radio.faa"), synthesis.faa)) synthesis.faa = true;
         ImGui::EndDisabled();
         ImGui::TextWrapped("%s", ui.text("radio.hint"));
         const auto error = service->preferences_error();
         if (!error.empty()) ImGui::TextWrapped("%s", error.c_str());
+        if (!invalid_setting.empty()) {
+            const auto warning = ui.format("error.profile_setting", {{"setting", invalid_setting}});
+            ImGui::TextWrapped("%s", warning.c_str());
+        }
     }
     ImGui::EndChild();
     if (ImGui::BeginChild("interface-settings", {}, card_flags)) {
         window->section_heading(ui.text("interface.language"));
         const char* choices[] = {ui.text("interface.auto"), "English", "Français", "Español"};
         ImGui::SetNextItemWidth(-1);
-        ImGui::Combo("##interface.language", &requested_language, choices, IM_ARRAYSIZE(choices));
+        int selection = requested_language;
+        if (ImGui::Combo("##interface.language", &selection, choices, IM_ARRAYSIZE(choices)))
+            request_interface_language(selection);
         if (language_save_failed) ImGui::TextWrapped("%s", ui.text("error.preferences"));
     }
     ImGui::EndChild();
-    auto updated = settings();
-    if (profile_loaded && updated != original) {
-        if (updated["model_unload"] != original["model_unload"] ||
-            updated["model_idle_minutes"] != original["model_idle_minutes"])
-            apply_unload_policy();
-        if (updated["model_load"] != original["model_load"] || updated["model"] != original["model"] ||
-            updated["language"] != original["language"] || updated["voice"] != original["voice"])
-            schedule_preload();
-        prepared.clear();
-        info.clear();
-        voice_info.clear();
-        service->save_profile(std::move(updated));
-    }
+    apply_synthesis_preferences(previous);
 }
 
 void Provider::draw_test(bool ready) {
     if (ImGui::BeginChild("pronunciation-card", {}, card_flags)) {
         window->section_heading(ui.text("test.title"));
         ImGui::BeginDisabled(!ready || local_request != 0);
-        const char* profiles[] = {faa ? ui.text("radio.inherit_faa") : ui.text("radio.inherit_sera"),
+        const char* profiles[] = {synthesis.faa ? ui.text("radio.inherit_faa") : ui.text("radio.inherit_sera"),
                                   ui.text("radio.sera"), ui.text("radio.faa")};
         if (ImGui::Combo(ui.label("test.profile"), &test_profile, profiles, IM_ARRAYSIZE(profiles))) {
             prepared.clear();
@@ -1001,6 +1340,10 @@ void Provider::draw_diagnostic() {
     if (const auto* detail = engine_failure_key(engine.failure)) engine_label += std::string(" · ") + ui.text(detail);
     const auto* loaded_model = model_status.state == ModelState::Ready ?
         ui.text(model_key(model_status.loaded_model)) : "—";
+    const auto secondary = service->secondary_model_status();
+    const char* secondary_label = secondary.state == ModelState::Ready ? ui.text(model_key(secondary.loaded_model)) :
+        secondary.state == ModelState::Loading ? ui.text("models.loading") :
+        ui.text(!synthesis.allow_secondary && engine.synthesis_limit == 1 ? "models.secondary_blocked" : "models.secondary_unloaded");
     const bool storage_failed = engine_preferences_failed || language_save_failed || !service->preferences_error().empty();
     std::string engine_version;
     if (!engine.phonon_version.empty()) engine_version = "Phonon " + engine.phonon_version;
@@ -1015,8 +1358,12 @@ void Provider::draw_diagnostic() {
         {ui.text("diagnostic.engine"), engine_label},
         {ui.text("diagnostic.engine_version"), engine_version.empty() ? "—" : engine_version},
         {ui.text("engine.threads"), engine.threads ? std::to_string(engine.threads) : "—"},
-        {ui.text("voice.model"), loaded_model},
+        {ui.text("engine.synthesis_limit_effective"), engine.ready && !engine.sleeping ?
+                                                   std::to_string(engine.synthesis_limit) : "—"},
+        {ui.text("engine.memory"), engine_memory_text(engine.resident_bytes)},
+        {ui.text("models.primary"), loaded_model},
         {ui.text("diagnostic.model_state"), ui.text(model_state_key(model_status.state))},
+        {ui.text("models.secondary"), secondary_label},
         {ui.text("diagnostic.audio"), ui.format("diagnostic.audio_format", {{"rate", std::to_string(XSPEAK_SAMPLE_RATE)}})},
         {ui.text("diagnostic.settings_storage"), storage_failed ? ui.text("error.preferences") : "OK"}
     };
@@ -1087,6 +1434,11 @@ void Provider::draw_diagnostic() {
 }
 
 void Provider::draw() {
+    const auto now = Clock::now();
+    if (now >= next_memory_sample) {
+        service->request_engine_memory_sample();
+        next_memory_sample = now + memory_sample_interval;
+    }
     load_profile();
     const bool ready = profile_loaded && service->ready();
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12, 12});

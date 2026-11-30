@@ -5,7 +5,6 @@
 #include <cstring>
 #include <string>
 
-#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -14,6 +13,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -24,7 +24,9 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <crt_externs.h>
+#include <libproc.h>
 #else
+#include <fstream>
 extern char** environ;
 #endif
 #endif
@@ -41,7 +43,7 @@ static std::uint64_t little_endian(const char* bytes, unsigned count) {
     return value;
 }
 
-static std::string wire_frame(const Json& message) {
+std::string Process::encode(const Json& message) try {
     const auto payload = message.dump();
     const auto size = payload.size() + 1;
     if (size > max_frame) return {};
@@ -50,6 +52,8 @@ static std::string wire_frame(const Json& message) {
     frame[4] = 'J';
     frame += payload;
     return frame;
+} catch (const Json::exception&) {
+    return {};
 }
 
 
@@ -85,18 +89,28 @@ struct Process::Impl {
     std::condition_variable available;
     std::deque<std::string> outbound;
     std::vector<Frame> inbound;
-    std::atomic<bool> dead{true};
+    bool stopping = true;
+    bool write_closed = false;
+    ChannelEnd read_end = ChannelEnd::Open;
 
     bool spawn();
     void terminate();
     void read_messages();
     void write_messages();
-    void fail() {
+    void stop_threads() {
         {
             std::lock_guard lock(mutex);
-            dead = true;
+            stopping = true;
         }
         available.notify_all();
+    }
+
+    void close_writer() {
+        {
+            std::lock_guard lock(mutex);
+            write_closed = true;
+        }
+        on_input();
     }
 };
 
@@ -226,27 +240,32 @@ void Process::Impl::terminate() {
 
 void Process::Impl::read_messages() {
     auto read_exact = [&](char* bytes, std::size_t size) {
-        while (size > 0) {
+        std::size_t received = 0;
+        while (received < size) {
 #ifdef _WIN32
             DWORD count = 0;
-            if (!ReadFile(from_engine, bytes, DWORD(size), &count, nullptr) || !count) return false;
+            if (!ReadFile(from_engine, bytes + received, DWORD(size - received), &count, nullptr) || !count) break;
 #else
-            const auto count = read(from_engine, bytes, size);
+            const auto count = read(from_engine, bytes + received, size - received);
             if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) return false;
+            if (count <= 0) break;
 #endif
-            bytes += count;
-            size -= std::size_t(count);
+            received += std::size_t(count);
         }
-        return true;
+        return received;
     };
-    while (!dead) {
+    auto end = ChannelEnd::InvalidFrame;
+    while (true) {
         char header[4]{};
-        if (!read_exact(header, sizeof(header))) break;
+        const auto size_read = read_exact(header, sizeof(header));
+        if (size_read != sizeof(header)) {
+            if (!size_read) end = ChannelEnd::Closed;
+            break;
+        }
         const auto size = little_endian(header, 4);
         if (size < 2 || size > max_frame) break;
         std::string bytes(std::size_t(size), '\0');
-        if (!read_exact(bytes.data(), bytes.size())) break;
+        if (read_exact(bytes.data(), bytes.size()) != bytes.size()) break;
         Frame frame;
         if (bytes[0] == 'J') {
             frame.message = Json::parse(bytes.begin() + 1, bytes.end(), nullptr, false);
@@ -261,14 +280,18 @@ void Process::Impl::read_messages() {
             }
         } else break;
         std::unique_lock lock(mutex);
-        available.wait(lock, [&] { return dead || inbound.size() < 128; });
-        if (dead) break;
+        available.wait(lock, [&] { return stopping || inbound.size() < 128; });
+        if (stopping) return;
         const bool first = inbound.empty();
         inbound.push_back(std::move(frame));
         lock.unlock();
         if (first) on_input();
     }
-    fail();
+    {
+        std::lock_guard lock(mutex);
+        read_end = end;
+    }
+    available.notify_all();
     on_input();
 }
 
@@ -279,12 +302,12 @@ void Process::Impl::write_messages() {
     sigaddset(&signals, SIGPIPE);
     pthread_sigmask(SIG_BLOCK, &signals, nullptr);
 #endif
-    while (!dead) {
+    while (true) {
         std::string next;
         {
             std::unique_lock lock(mutex);
-            available.wait(lock, [&] { return dead || !outbound.empty(); });
-            if (dead) break;
+            available.wait(lock, [&] { return stopping || read_end != ChannelEnd::Open || !outbound.empty(); });
+            if (stopping || read_end != ChannelEnd::Open) break;
             next = std::move(outbound.front());
             outbound.pop_front();
         }
@@ -293,11 +316,11 @@ void Process::Impl::write_messages() {
 #ifdef _WIN32
             DWORD count = 0;
             if (!WriteFile(to_engine, next.data() + offset, DWORD(next.size() - offset), &count, nullptr) ||
-                !count) { fail(); on_input(); break; }
+                !count) { close_writer(); return; }
 #else
             const auto count = write(to_engine, next.data() + offset, next.size() - offset);
             if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) { fail(); on_input(); break; }
+            if (count <= 0) { close_writer(); return; }
 #endif
             offset += size_t(count);
         }
@@ -317,7 +340,9 @@ bool Process::start() {
     }
     {
         std::lock_guard lock(state.mutex);
-        state.dead = false;
+        state.stopping = false;
+        state.write_closed = false;
+        state.read_end = ChannelEnd::Open;
     }
     try {
         state.reader = std::thread([&state] { state.read_messages(); });
@@ -330,31 +355,60 @@ bool Process::start() {
 }
 
 bool Process::send(const Json& message) {
-    auto line = wire_frame(message);
+    const auto type = message.value("type", "");
+    return send_frame(encode(message), type == "end" || type == "cancel" || type == "shutdown" || type == "cancel_download");
+}
+
+bool Process::send_frame(std::string line, bool control) {
     auto& state = *impl_;
     std::lock_guard lock(state.mutex);
-    const auto type = message.value("type", "");
-    const bool control = type == "end" || type == "cancel" || type == "shutdown" || type == "cancel_download";
-    if (state.dead || line.empty() || state.outbound.size() >= (control ? 68u : 64u)) return false;
+    if (state.stopping || state.write_closed || state.read_end != ChannelEnd::Open || line.empty() || state.outbound.size() >= (control ? 68u : 64u)) return false;
     state.outbound.push_back(std::move(line));
     state.available.notify_all();
     return true;
 }
 
-std::vector<Frame> Process::receive() {
+ProcessInput Process::receive() {
     auto& state = *impl_;
     std::lock_guard lock(state.mutex);
-    std::vector<Frame> messages;
-    messages.swap(state.inbound);
-    if (messages.size() == 128) state.available.notify_all();
-    return messages;
+    ProcessInput input{{}, state.read_end, state.write_closed};
+    input.frames.swap(state.inbound);
+    if (input.frames.size() == 128) state.available.notify_all();
+    return input;
 }
 
-bool Process::failed() const { return impl_->dead; }
+bool Process::failed() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->stopping || impl_->write_closed || impl_->read_end != ChannelEnd::Open;
+}
+
+std::optional<std::uint64_t> Process::resident_bytes() const {
+    if (failed()) return std::nullopt;
+    const auto child = impl_->child;
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS memory{};
+    if (child && K32GetProcessMemoryInfo(child, &memory, sizeof(memory)) && memory.WorkingSetSize)
+        return memory.WorkingSetSize;
+#elif defined(__APPLE__)
+    proc_taskinfo memory{};
+    if (child > 0 && proc_pidinfo(child, PROC_PIDTASKINFO, 0, &memory, sizeof(memory)) == sizeof(memory) &&
+        memory.pti_resident_size)
+        return memory.pti_resident_size;
+#else
+    static const auto page_size = sysconf(_SC_PAGESIZE);
+    if (child > 0 && page_size > 0) {
+        std::ifstream statm("/proc/" + std::to_string(child) + "/statm");
+        std::uint64_t total_pages = 0, resident_pages = 0;
+        if (statm >> total_pages >> resident_pages && resident_pages)
+            return resident_pages * static_cast<std::uint64_t>(page_size);
+    }
+#endif
+    return std::nullopt;
+}
 
 void Process::stop() {
     auto& state = *impl_;
-    if (!state.dead && state.writer.joinable()) {
+    if (!failed() && state.writer.joinable()) {
         send({{"type", "shutdown"}});
 #ifdef _WIN32
         if (state.child) WaitForSingleObject(state.child, 75);
@@ -362,7 +416,7 @@ void Process::stop() {
         std::this_thread::sleep_for(25ms);
 #endif
     }
-    state.fail();
+    state.stop_threads();
     state.terminate();
     if (state.writer.joinable()) state.writer.join();
     if (state.reader.joinable()) state.reader.join();
