@@ -179,7 +179,7 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
 }
 
 void test_engine_pool(const fs::path& engine, const fs::path& model_assets) {
-    EnginePool pool(engine, model_assets, {}, Json::object(), EngineMode::Enabled, 2, 2);
+    EnginePool pool(engine, model_assets, {}, Json::object(), EngineMode::Enabled, {1, 16}, 2);
     pool.set_synthesis_timeouts({20, 12});
     pool.set_idle_timeout(std::nullopt);
     const auto wait_for = [&](auto visit, auto done, const char* failure) {
@@ -193,6 +193,9 @@ void test_engine_pool(const fs::path& engine, const fs::path& model_assets) {
     };
     const auto ignore = [](const Event&) {};
     wait_for(ignore, [&] { return pool.ready(); }, "No engine pool catalog");
+    const auto started = pool.engine_status();
+    require(started.threads == 1 && started.cache && started.cache->budget_mib == 16 && started.cache->helpers == 1,
+        "The primary helper did not apply its own thread and cache settings");
     const auto installed = pool.installed_catalog();
     const auto has_variant = [&](const std::string& model, const std::string& format) {
         for (const auto& entry : installed.at("models"))
@@ -246,6 +249,9 @@ void test_engine_pool(const fs::path& engine, const fs::path& model_assets) {
     require(first_samples && second_samples && second_overtook_first, "The two syntheses ran sequentially");
     require(pool.model_status().loaded_model == primary.at("model") &&
         pool.secondary_model_status().loaded_model == other.at("model"), "Auxiliaries did not retain independent models");
+    const auto cache = pool.engine_status().cache;
+    require(cache && cache->budget_mib == 16 && cache->helpers == 2 &&
+        cache->used_bytes <= 32 * 1024 * 1024, "The two helpers did not report cache usage within their combined budget");
     pool.request_engine_memory_sample();
     wait_for(ignore, [&] { return pool.engine_status().resident_bytes.value_or(0) > 0; },
         "Could not read pool memory");
@@ -277,9 +283,14 @@ void test_engine_pool(const fs::path& engine, const fs::path& model_assets) {
         "The secondary model was not released after use");
     require(pool.model_status().loaded_model == primary.at("model"), "Releasing the secondary model changed the primary");
     pool.set_synthesis_limit(1);
+    pool.set_helper_settings({1, 0});
+    require(pool.engine_status().cache && pool.engine_status().cache->budget_mib == 16,
+        "The running helper applied the new cache budget before restart");
     require(pool.restart_engine(), "Could not restart the engine pool");
     wait_for(ignore, [&] { return pool.ready(); }, "Engine pool did not restart");
-    require(pool.engine_status().synthesis_limit == 1, "The sequential limit was not applied");
+    const auto restarted = pool.engine_status();
+    require(restarted.synthesis_limit == 1 && restarted.cache && restarted.cache->budget_mib == 0,
+        "Restart did not apply the sequential limit and disabled cache");
     if (two_models) {
         policy.secondary_idle = 200ms;
         pool.set_model_policy(policy);
@@ -293,6 +304,9 @@ void test_engine_pool(const fs::path& engine, const fs::path& model_assets) {
             }
         }, [&] { return second_done; }, "Secondary synthesis never ended in serial mode");
         require(pool.secondary_model_status().state == ModelState::Ready, "Secondary model was not retained on completion");
+        const auto uncached = pool.engine_status().cache;
+        require(uncached && uncached->helpers == 2 && uncached->budget_mib == 0 && uncached->used_bytes == 0,
+            "The secondary helper did not inherit the disabled cache");
         wait_for(ignore, [&] { return pool.secondary_model_status().state == ModelState::Unloaded; },
             "Secondary model did not unload after inactivity");
     }
@@ -539,7 +553,7 @@ int main(int argc, char** argv) {
     std::uint64_t rejected = 0;
     require(service.submit(1, "The cabin is ready.", options, XSPEAK_COMPLETE, rejected) == XSPEAK_UNAVAILABLE,
         "Synthesis woke a suspended helper");
-    service.set_engine_threads(1);
+    service.set_helper_settings({1, 16});
     require(service.set_engine_mode(EngineMode::Enabled), "Suspended helper could not resume");
     auto resume_deadline = std::chrono::steady_clock::now() + 10s;
     while (!service.ready() && std::chrono::steady_clock::now() < resume_deadline)

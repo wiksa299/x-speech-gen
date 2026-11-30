@@ -39,6 +39,7 @@ enum Command {
         protocol: u32,
         active_root: Option<PathBuf>,
         threads: Option<usize>,
+        cache_mib: Option<usize>,
         #[serde(default)]
         ui_strings: HashMap<String, String>,
     },
@@ -98,6 +99,7 @@ fn message(out: &mut impl Write, json: Value) -> Result<()> {
 fn ready_reply(engine: &Engine, threads: usize, folder_error: &str) -> Value {
     json!({"type":"ready","protocol":PROTOCOL_VERSION,"catalog":engine.capabilities(),
         "engine_version":env!("CARGO_PKG_VERSION"),"phonon_version":env!("XSPEAK_PHONON_VERSION"),"threads":threads,
+        "cache_mib":xn_gemm::packed_cache::budget_bytes() / (1024 * 1024),
         "model_root":engine.root,"model_root_error":folder_error})
 }
 
@@ -115,26 +117,8 @@ fn check_catalog_frame(reply: &Value) -> Result<()> {
 }
 
 pub fn serve() -> Result<()> {
-    let (send, commands) = mpsc::sync_channel(16);
-    let cancelled = Arc::new(AtomicU64::new(0));
-    let control = Arc::clone(&cancelled);
-    thread::spawn(move || {
-        let mut input = std::io::stdin().lock();
-        while let Ok(command) = receive(&mut input) {
-            match command {
-                Command::Cancel { id } => control.store(id, Ordering::Release),
-                Command::Shutdown => break,
-                _ => {
-                    if send.try_send(command).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        control.store(u64::MAX, Ordering::Release);
-    });
+    let first = receive(&mut std::io::stdin().lock())?;
     let mut output = std::io::stdout().lock();
-    let first = commands.recv()?;
     if let Command::PickFolder {
         protocol: PROTOCOL_VERSION,
         ui_strings,
@@ -156,13 +140,32 @@ pub fn serve() -> Result<()> {
         protocol: PROTOCOL_VERSION,
         active_root,
         threads,
+        cache_mib,
         ui_strings,
     } = first
     else {
         bail!("Expected protocol {PROTOCOL_VERSION} initialization");
     };
     locale::set_catalog(ui_strings);
-    let threads = crate::configure_threads(threads)?;
+    let threads = crate::configure_engine(threads, cache_mib)?;
+    let (send, commands) = mpsc::sync_channel(16);
+    let cancelled = Arc::new(AtomicU64::new(0));
+    let control = Arc::clone(&cancelled);
+    thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        while let Ok(command) = receive(&mut input) {
+            match command {
+                Command::Cancel { id } => control.store(id, Ordering::Release),
+                Command::Shutdown => break,
+                _ => {
+                    if send.try_send(command).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        control.store(u64::MAX, Ordering::Release);
+    });
     let mut errors = Vec::new();
     let custom = active_root.and_then(|path| {
         open_custom_root(path)
@@ -216,7 +219,8 @@ pub fn serve() -> Result<()> {
                 message(
                     &mut output,
                     json!({
-                        "type":"preloaded", "loaded_model":engine.loaded_model(), "detail":detail
+                        "type":"preloaded", "loaded_model":engine.loaded_model(), "detail":detail,
+                        "cache_bytes":xn_gemm::packed_cache::stats().0
                     }),
                 )?;
             }
@@ -259,6 +263,7 @@ pub fn serve() -> Result<()> {
                     }
                 };
                 terminal["loaded_model"] = json!(engine.loaded_model());
+                terminal["cache_bytes"] = json!(xn_gemm::packed_cache::stats().0);
                 message(&mut output, terminal)?;
             }
             Command::Preview { id, request } => {

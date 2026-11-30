@@ -225,7 +225,7 @@ void check_preferences_while_busy(const fs::path& binary) {
     Fixture fixture(binary, "independent");
     auto writer = std::make_shared<PreferenceWriter>();
     Service service(fixture.engine, fixture.root, fixture.prefs, Service::default_idle_timeout,
-                    Json::object(), EngineMode::Enabled, 2, writer);
+                    Json::object(), EngineMode::Enabled, {2}, writer);
     std::ofstream(fixture.root / "continue") << "1";
     wait_for([&] { return service.ready(); }, "Persistence fixture never started");
     std::promise<void> entered, release;
@@ -255,7 +255,7 @@ void check_folder_commit(const fs::path& binary) {
     Fixture fixture(binary, "folder");
     auto writer = std::make_shared<PreferenceWriter>();
     Service service(fixture.engine, fixture.root, fixture.prefs, Service::default_idle_timeout,
-                    Json::object(), EngineMode::Enabled, 2, writer);
+                    Json::object(), EngineMode::Enabled, {2}, writer);
     wait_for([&] { return service.ready(); }, "Folder fixture never started");
     std::promise<void> entered, release;
     const auto unblock = release.get_future().share();
@@ -524,7 +524,7 @@ Json public_catalog(EnginePool& pool, const Json& defaults = Json::object()) {
 void check_independent_routing(const fs::path& binary) {
     Fixture fixture(binary, "independent");
     std::ofstream(fixture.root / "continue") << "1";
-    EnginePool pool(fixture.engine, fixture.root, fixture.prefs, Json::object(), EngineMode::Enabled, 2, 1);
+    EnginePool pool(fixture.engine, fixture.root, fixture.prefs, Json::object(), EngineMode::Enabled, {2}, 1);
     pool.set_model_policy({"phonon-40m-en", "q8", true, std::nullopt});
     wait_for([&] { return pool.ready(); }, "Primary fixture never started");
 
@@ -584,7 +584,7 @@ void check_independent_routing(const fs::path& binary) {
 void check_default_fallback(const fs::path& binary) {
     Fixture fixture(binary, "independent");
     std::ofstream(fixture.root / "continue") << "1";
-    EnginePool pool(fixture.engine, fixture.root, fixture.prefs, Json::object(), EngineMode::Enabled, 2, 2);
+    EnginePool pool(fixture.engine, fixture.root, fixture.prefs, Json::object(), EngineMode::Enabled, {1}, 2);
     pool.set_model_policy({"phonon-40m-en", "q8", true, std::nullopt});
     wait_for([&] { return pool.ready(); }, "Two-synthesis fixture did not start");
     auto render = [&](const char* text, const Json& settings, unsigned result) {
@@ -613,7 +613,7 @@ void check_default_fallback(const fs::path& binary) {
 void check_burst_delivery(const fs::path& binary) {
     Fixture fixture(binary, "burst");
     std::ofstream(fixture.root / "continue") << "1";
-    EnginePool pool(fixture.engine, fixture.root, fixture.prefs, Json::object(), EngineMode::Enabled, 2, 2);
+    EnginePool pool(fixture.engine, fixture.root, fixture.prefs, Json::object(), EngineMode::Enabled, {1}, 2);
     pool.set_model_policy({"phonon-40m-en", "q8", true, std::nullopt});
     wait_for([&] { return pool.ready(); }, "Burst fixture never started");
     std::uint64_t primary = 0, secondary = 0;

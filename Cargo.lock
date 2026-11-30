@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "xspeak-engine"
-version = "0.1.0-beta.7"
+version = "0.1.0-beta.8"
 dependencies = [
  "anyhow",
  "hound",
@@ -1246,6 +1246,8 @@ dependencies = [
  "serde",
  "serde_json",
  "windows-sys",
+ "xn",
+ "xn-gemm",
 ]
 
 [[package]]

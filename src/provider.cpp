@@ -43,6 +43,10 @@ using Clock = std::chrono::steady_clock;
 constexpr auto memory_sample_interval = std::chrono::seconds(2);
 constexpr auto card_flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY;
 constexpr ImVec4 primary_button{0.16f, 0.36f, 0.57f, 1.f};
+constexpr ImVec4 enable_button{0.18f, 0.34f, 0.27f, 1.f};
+constexpr ImVec4 disable_button{0.40f, 0.23f, 0.25f, 1.f};
+constexpr std::array cache_choices{0u, 16u, 32u, 64u, 256u};
+constexpr std::uint64_t bytes_per_mib = 1024 * 1024;
 constexpr ImU32 status_green = IM_COL32(135, 211, 164, 255);
 constexpr ImU32 status_amber = IM_COL32(230, 187, 130, 255);
 constexpr ImU32 status_gray = IM_COL32(137, 147, 159, 255);
@@ -70,9 +74,15 @@ const char* model_key(const std::string& id) {
 
 std::string engine_memory_text(std::optional<std::uint64_t> bytes) {
     if (!bytes) return "—";
-    constexpr std::uint64_t bytes_per_mib = 1024 * 1024;
     const auto mib = (*bytes + bytes_per_mib / 2) / bytes_per_mib;
     return ui.format("engine.memory_value", {{"size", std::to_string(mib)}});
+}
+
+std::string cache_status_text(const std::optional<CacheStatus>& cache) {
+    if (!cache) return "—";
+    return ui.format("engine.cache_value", {
+        {"used", std::to_string((cache->used_bytes + bytes_per_mib / 2) / bytes_per_mib)},
+        {"limit", std::to_string(cache->budget_mib * cache->helpers)}});
 }
 
 std::string local_time(std::chrono::system_clock::time_point point) {
@@ -116,14 +126,14 @@ const char* engine_failure_key(EngineFailure failure) {
 
 struct EnginePreferences {
     bool enabled = true;
-    unsigned threads = 2;
+    HelperSettings helper;
     unsigned synthesis_limit = 1;
     SynthesisTimeouts timeouts;
 };
 
 EnginePreferences read_engine_preferences(const fs::path& path, unsigned available) {
     EnginePreferences result;
-    result.threads = std::min(2u, available);
+    result.helper.threads = std::min(result.helper.threads, available);
     std::ifstream file(path, std::ios::binary);
     char bytes[1024];
     if (!file || file.read(bytes, sizeof(bytes)) || !file.eof() || file.bad()) return result;
@@ -131,9 +141,21 @@ EnginePreferences read_engine_preferences(const fs::path& path, unsigned availab
     if (!json.is_object()) return result;
     if (const auto saved = json.find("enabled"); saved != json.end() && saved->is_boolean())
         result.enabled = saved->get<bool>();
-    if (const auto saved = json.find("cpu_threads"); saved != json.end() && saved->is_number_unsigned())
-        result.threads = static_cast<unsigned>(std::clamp(saved->get<std::uint64_t>(), std::uint64_t(1), std::uint64_t(available)));
-    if (json.contains("synthesis_limit") && json["synthesis_limit"] == 2) result.synthesis_limit = 2;
+    if (available >= 2 && json.value("synthesis_limit", Json()) == 2) result.synthesis_limit = 2;
+    const auto maximum = std::uint64_t(available / result.synthesis_limit);
+    if (const auto saved = json.find("threads_per_helper"); saved != json.end() && saved->is_number_unsigned()) {
+        result.helper.threads = static_cast<unsigned>(std::clamp(saved->get<std::uint64_t>(), std::uint64_t(1), maximum));
+    } else if (const auto total = json.find("cpu_threads"); total != json.end() && total->is_number_unsigned()) {
+        result.helper.threads = static_cast<unsigned>(
+            std::clamp(total->get<std::uint64_t>() / result.synthesis_limit, std::uint64_t(1), maximum));
+    } else {
+        result.helper.threads = std::min(result.helper.threads, static_cast<unsigned>(maximum));
+    }
+    if (const auto saved = json.find("xn_cache_mib"); saved != json.end() && saved->is_number_unsigned()) {
+        const auto size = saved->get<std::uint64_t>();
+        if (std::find(cache_choices.begin(), cache_choices.end(), size) != cache_choices.end())
+            result.helper.cache_mib = static_cast<unsigned>(size);
+    }
     const auto read_timeout = [&](const char* key, int& seconds) {
         const auto saved = json.find(key);
         if (saved == json.end() || !saved->is_number_unsigned()) return;
@@ -146,7 +168,8 @@ EnginePreferences read_engine_preferences(const fs::path& path, unsigned availab
 }
 
 Json encode_engine_preferences(const EnginePreferences& preferences) {
-    return {{"enabled", preferences.enabled}, {"cpu_threads", preferences.threads},
+    return {{"enabled", preferences.enabled}, {"threads_per_helper", preferences.helper.threads},
+            {"xn_cache_mib", preferences.helper.cache_mib},
             {"synthesis_limit", preferences.synthesis_limit},
             {"first_audio_timeout_seconds", preferences.timeouts.first_audio_seconds},
             {"audio_gap_timeout_seconds", preferences.timeouts.audio_gap_seconds}};
@@ -260,6 +283,11 @@ void wrapped_item_tooltip(const char* text) {
     ImGui::TextUnformatted(text);
     ImGui::PopTextWrapPos();
     ImGui::EndTooltip();
+}
+
+void settings_label(const char* label, const char* tooltip) {
+    ImGui::TextWrapped("%s", ui.text(label));
+    wrapped_item_tooltip(ui.text(tooltip));
 }
 
 struct SynthesisPreferences {
@@ -483,7 +511,7 @@ void Provider::enable() {
     folder_picker = std::make_unique<FolderPicker>(executable);
 #endif
     service = std::make_unique<EnginePool>(std::move(executable), std::move(models), preferences, ui.engine_strings(),
-        engine_preferences.enabled ? EngineMode::Enabled : EngineMode::Disabled, engine_preferences.threads,
+        engine_preferences.enabled ? EngineMode::Enabled : EngineMode::Disabled, engine_preferences.helper,
         engine_preferences.synthesis_limit, preference_writer);
     service->set_synthesis_timeouts(engine_preferences.timeouts);
     accepting = true;
@@ -608,7 +636,8 @@ void Provider::schedule_preload() {
 void Provider::apply_engine_preferences(const EnginePreferences& updated) {
     if (updated.enabled != engine_preferences.enabled &&
         !service->set_engine_mode(updated.enabled ? EngineMode::Enabled : EngineMode::Disabled)) return;
-    if (updated.threads != engine_preferences.threads) service->set_engine_threads(updated.threads);
+    if (updated.helper.threads != engine_preferences.helper.threads ||
+        updated.helper.cache_mib != engine_preferences.helper.cache_mib) service->set_helper_settings(updated.helper);
     if (updated.synthesis_limit != engine_preferences.synthesis_limit) service->set_synthesis_limit(updated.synthesis_limit);
     if (updated.timeouts.first_audio_seconds != engine_preferences.timeouts.first_audio_seconds ||
         updated.timeouts.audio_gap_seconds != engine_preferences.timeouts.audio_gap_seconds)
@@ -849,11 +878,15 @@ void Provider::draw_engine_settings() {
             ImGui::TextWrapped("%s", ui.text(detail));
         const bool idle = !local_request && !player->playing() && owners.empty();
         ImGui::BeginDisabled(!idle || !engine.can_change_mode);
-        bool requested = enabled;
-        if (ImGui::Checkbox(ui.label("engine.enabled"), &requested)) {
-            updated.enabled = requested;
+        const auto power_color = enabled ? disable_button : enable_button;
+        ImGui::PushStyleColor(ImGuiCol_Button, power_color);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {power_color.x + .08f, power_color.y + .08f, power_color.z + .08f, 1.f});
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, {power_color.x - .04f, power_color.y - .04f, power_color.z - .04f, 1.f});
+        if (ImGui::Button(ui.label(enabled ? "engine.disable_action" : "engine.enabled"))) {
+            updated.enabled = !enabled;
             edited = true;
         }
+        ImGui::PopStyleColor(3);
         ImGui::BeginDisabled(!enabled);
         if (next_action_button(ui.label(suspended ? "engine.resume" : "engine.suspend")))
             service->set_engine_mode(suspended ? EngineMode::Enabled : EngineMode::Suspended);
@@ -866,56 +899,79 @@ void Provider::draw_engine_settings() {
         ImGui::BeginDisabled(!enabled || suspended || engine.restarting || !idle);
         const bool columns = ImGui::GetContentRegionAvail().x >= 430.f &&
             ImGui::BeginTable("engine-limits", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame);
-        if (columns) ImGui::TableNextColumn();
-        ImGui::TextUnformatted(ui.text("engine.threads"));
-        ImGui::SetNextItemWidth(180.f);
-        const auto threads_label = std::to_string(engine_preferences.threads);
+        if (columns) {
+            ImGui::TableNextColumn();
+            settings_label("engine.threads", "engine.threads_hint");
+            ImGui::TableNextColumn();
+            settings_label("engine.synthesis_limit", "engine.parallel_hint");
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+        } else {
+            settings_label("engine.threads", "engine.threads_hint");
+        }
+        ImGui::SetNextItemWidth(std::min(180.f, ImGui::GetContentRegionAvail().x));
+        const auto threads_label = std::to_string(updated.helper.threads);
         if (ImGui::BeginCombo("##cpu-threads", threads_label.c_str())) {
-            for (unsigned threads = 1; threads <= available_threads; ++threads) {
-                if (ImGui::Selectable(std::to_string(threads).c_str(), threads == engine_preferences.threads) &&
-                    threads != engine_preferences.threads) {
-                    updated.threads = threads;
+            for (unsigned threads = 1; threads <= available_threads / updated.synthesis_limit; ++threads) {
+                if (ImGui::Selectable(std::to_string(threads).c_str(), threads == updated.helper.threads) &&
+                    threads != updated.helper.threads) {
+                    updated.helper.threads = threads;
                     edited = true;
                 }
             }
             ImGui::EndCombo();
         }
-        const auto available = ui.format("engine.threads_available", {{"count", std::to_string(available_threads)}});
-        same_line_if_fits(ImGui::CalcTextSize(available.c_str()).x);
-        ImGui::TextWrapped("%s", available.c_str());
+        wrapped_item_tooltip(ui.text("engine.threads_hint"));
+        const auto total = ui.format("engine.thread_total", {
+            {"count", std::to_string(updated.helper.threads * updated.synthesis_limit)},
+            {"available", std::to_string(available_threads)}});
+        same_line_if_fits(ImGui::CalcTextSize(total.c_str()).x);
+        ImGui::TextDisabled("%s", total.c_str());
         if (columns) ImGui::TableNextColumn();
-        ImGui::TextUnformatted(ui.text("engine.synthesis_limit"));
+        else settings_label("engine.synthesis_limit", "engine.parallel_hint");
+        ImGui::SetNextItemWidth(std::min(180.f, ImGui::GetContentRegionAvail().x));
         const char* limits[] = {"1", "2"};
-        int limit = static_cast<int>(engine_preferences.synthesis_limit) - 1;
-        ImGui::SetNextItemWidth(180.f);
-        if (ImGui::Combo("##synthesis-limit", &limit, limits, IM_ARRAYSIZE(limits))) {
+        int limit = static_cast<int>(updated.synthesis_limit) - 1;
+        if (ImGui::Combo("##synthesis-limit", &limit, limits, available_threads >= 2 ? 2 : 1)) {
             updated.synthesis_limit = static_cast<unsigned>(limit + 1);
+            updated.helper.threads = std::min(updated.helper.threads, available_threads / updated.synthesis_limit);
             edited = true;
         }
+        wrapped_item_tooltip(ui.text("engine.parallel_hint"));
         if (columns) ImGui::EndTable();
-        const auto requested_limit = std::min(engine_preferences.synthesis_limit, engine_preferences.threads);
-        ImGui::TextWrapped("%s", ui.text(requested_limit < engine_preferences.synthesis_limit ?
-            "engine.parallel_single_thread" : "engine.parallel_budget"));
-        if (engine.ready && !engine.sleeping && (engine.threads != engine_preferences.threads ||
-            engine.synthesis_limit != requested_limit)) {
+
+        settings_label("engine.cache", "engine.cache_hint");
+        ImGui::SetNextItemWidth(std::min(180.f, ImGui::GetContentRegionAvail().x));
+        const auto cache_label = engine_memory_text(std::uint64_t(updated.helper.cache_mib) * bytes_per_mib);
+        if (ImGui::BeginCombo("##xn-cache", cache_label.c_str())) {
+            for (const auto size : cache_choices) {
+                const auto label = engine_memory_text(std::uint64_t(size) * bytes_per_mib);
+                if (ImGui::Selectable(label.c_str(), size == updated.helper.cache_mib) && size != updated.helper.cache_mib) {
+                    updated.helper.cache_mib = size;
+                    edited = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        wrapped_item_tooltip(ui.text("engine.cache_hint"));
+        if (engine.ready && !engine.sleeping && service->settings_pending()) {
             ImGui::PushStyleColor(ImGuiCol_Text, status_amber);
             ImGui::TextWrapped("%s", ui.text("engine.restart_hint"));
             ImGui::PopStyleColor();
-        } else {
-            ImGui::TextWrapped("%s", ui.text("engine.threads_hint"));
         }
         ImGui::EndDisabled();
         ImGui::BeginDisabled(!enabled || suspended || engine.restarting);
         struct TimeoutField {
             const char* label;
+            const char* tooltip;
             const char* id;
             int& draft;
             int& saved;
         };
         const TimeoutField fields[] = {
-            {ui.text("engine.first_audio_timeout"), "##first-audio-timeout",
+            {"engine.first_audio_timeout", "engine.first_audio_timeout_hint", "##first-audio-timeout",
                 draft.timeout_draft.first_audio_seconds, updated.timeouts.first_audio_seconds},
-            {ui.text("engine.audio_gap_timeout"), "##audio-gap-timeout",
+            {"engine.audio_gap_timeout", "engine.audio_gap_timeout_hint", "##audio-gap-timeout",
                 draft.timeout_draft.audio_gap_seconds, updated.timeouts.audio_gap_seconds}
         };
         bool timeouts_changed = false;
@@ -923,6 +979,7 @@ void Provider::draw_engine_settings() {
             ImGui::SetNextItemWidth(84.f);
             ImGui::InputInt(field.id, &field.draft, 0);
             const bool commit = ImGui::IsItemDeactivatedAfterEdit();
+            wrapped_item_tooltip(ui.text(field.tooltip));
             ImGui::SameLine();
             ImGui::TextUnformatted("s");
             if (!commit) return;
@@ -935,7 +992,7 @@ void Provider::draw_engine_settings() {
             if (ImGui::BeginTable("synthesis-timeouts", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame)) {
                 for (const auto& field : fields) {
                     ImGui::TableNextColumn();
-                    ImGui::TextUnformatted(field.label);
+                    settings_label(field.label, field.tooltip);
                 }
                 ImGui::TableNextRow();
                 for (const auto& field : fields) {
@@ -946,12 +1003,11 @@ void Provider::draw_engine_settings() {
             }
         } else {
             for (const auto& field : fields) {
-                ImGui::TextUnformatted(field.label);
+                settings_label(field.label, field.tooltip);
                 draw_timeout(field);
             }
         }
         edited |= timeouts_changed;
-        ImGui::TextWrapped("%s", ui.text("engine.timeout_hint"));
         ImGui::EndDisabled();
         ImGui::TextWrapped("%s · %s", ui.text("engine.memory"), engine_memory_text(engine.resident_bytes).c_str());
         if (engine_preferences_failed) ImGui::TextWrapped("%s", ui.text("error.preferences"));
@@ -963,18 +1019,45 @@ void Provider::draw_engine_settings() {
 void Provider::draw_model_settings(bool ready) {
     if (ImGui::BeginChild("model-settings", {}, card_flags)) {
         const auto room = ImGui::GetContentRegionAvail().x;
+        const auto right_edge = ImGui::GetCursorPosX() + room;
         const auto status = service->model_status();
+        const auto secondary_status = service->secondary_model_status();
+        const auto installed_name = [&](const std::string& model) {
+            return std::string(ui.text(model_key(model))) + (synthesis.weight_format == "q8" ? " · Q8" : " · F32");
+        };
+        const auto line_width = [&](const std::string& label) {
+            return std::min(room, ImGui::CalcTextSize(label.c_str()).x + 16.f);
+        };
         const bool loaded = status.state == ModelState::Ready;
-        const auto label = loaded ? ui.format("models.loaded_name", {{"model", ui.text(model_key(status.loaded_model))}}) :
-            ui.text(model_state_key(status.state));
-        status_heading(*window, ui.text("models.title"), label.c_str(), status.state == ModelState::Loading ?
-            status_amber : loaded ? status_green : status_gray);
+        const auto label = loaded ? installed_name(status.loaded_model) : ui.text(model_state_key(status.state));
+        window->section_heading(ui.text("models.title"));
+        const auto width = line_width(label);
+        if (ImGui::GetItemRectSize().x + width + ImGui::GetStyle().ItemSpacing.x <= room)
+            ImGui::SameLine(right_edge - width);
+        else ImGui::SetCursorPosX(right_edge - width);
+        status_line(label.c_str(), status.state == ModelState::Loading ? status_amber : loaded ? status_green : status_gray);
+        if (secondary_status.state != ModelState::Unloaded) {
+            const bool secondary_loaded = secondary_status.state == ModelState::Ready;
+            const auto secondary_label = secondary_loaded ?
+                ui.format("models.secondary_status", {{"model", installed_name(secondary_status.loaded_model)}}) :
+                ui.text("models.secondary_loading");
+            ImGui::SetCursorPosX(right_edge - line_width(secondary_label));
+            status_line(secondary_label.c_str(), secondary_loaded ? status_green : status_amber);
+        }
         ImGui::BeginDisabled(!ready || local_request || player->playing());
         const bool columns = room >= 430.f &&
             ImGui::BeginTable("model-selection", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame);
         const auto& format = draft.pending_weight_format.empty() ? synthesis.weight_format : draft.pending_weight_format;
-        if (columns) ImGui::TableNextColumn();
-        ImGui::TextUnformatted(ui.text("voice.model"));
+        if (columns) {
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(ui.text("models.primary"));
+            ImGui::TableNextColumn();
+            settings_label("models.weight_format", "models.quantization_hint");
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+        } else {
+            ImGui::TextUnformatted(ui.text("models.primary"));
+        }
         ImGui::SetNextItemWidth(-1);
         if (catalog_cache.is_object()) {
             const auto& candidate = draft.pending_model.empty() ? synthesis.model : draft.pending_model;
@@ -990,7 +1073,7 @@ void Provider::draw_model_settings(bool ready) {
             }
         } else if (ImGui::BeginCombo("##model", "—")) ImGui::EndCombo();
         if (columns) ImGui::TableNextColumn();
-        ImGui::TextUnformatted(ui.text("models.weight_format"));
+        else settings_label("models.weight_format", "models.quantization_hint");
         ImGui::SetNextItemWidth(-1);
         const char* formats[] = {"Q8", "F32"};
         int format_index = format == "q8" ? 0 : 1;
@@ -998,6 +1081,7 @@ void Provider::draw_model_settings(bool ready) {
             const std::string requested = format_index == 0 ? "q8" : "safetensors";
             draft.pending_weight_format = requested == synthesis.weight_format ? std::string{} : requested;
         }
+        wrapped_item_tooltip(ui.text("models.quantization_hint"));
         if (columns) ImGui::EndTable();
         if (catalog_cache.is_object() && (!draft.pending_model.empty() || !draft.pending_weight_format.empty())) {
             const auto& candidate = draft.pending_model.empty() ? synthesis.model : draft.pending_model;
@@ -1045,25 +1129,23 @@ void Provider::draw_model_settings(bool ready) {
         if (ImGui::Combo("##unload-model", &unload, unload_labels.data(), int(unload_labels.size())))
             synthesis.unload_policy = static_cast<UnloadPolicy>(unload);
         if (synthesis.unload_policy == UnloadPolicy::Inactivity) {
-            ImGui::TextUnformatted(ui.text("models.idle_minutes"));
+            ImGui::TextUnformatted(ui.text("models.primary_idle_minutes"));
             ImGui::SetNextItemWidth(-1);
             ImGui::SliderInt("##model-idle-minutes", &draft.idle_minutes_draft, 1, 60);
             if (ImGui::IsItemDeactivatedAfterEdit()) synthesis.idle_minutes = draft.idle_minutes_draft;
         }
         ImGui::BeginDisabled(service->busy() || !owners.empty());
         ImGui::Checkbox(ui.label("models.allow_secondary"), &synthesis.allow_secondary);
+        wrapped_item_tooltip(ui.text("models.secondary_hint"));
         ImGui::EndDisabled();
-        ImGui::TextWrapped("%s", ui.text("models.secondary_hint"));
         ImGui::BeginDisabled(!synthesis.allow_secondary);
-        const auto secondary_labels = std::array{ui.text("models.after_use"), ui.text("models.secondary_deactivation"),
-                                                ui.text("models.inactivity")};
         int secondary = static_cast<int>(synthesis.secondary_unload);
         ImGui::TextUnformatted(ui.text("models.secondary_unload"));
         ImGui::SetNextItemWidth(-1);
-        if (ImGui::Combo("##secondary-unload", &secondary, secondary_labels.data(), int(secondary_labels.size())))
+        if (ImGui::Combo("##secondary-unload", &secondary, unload_labels.data(), int(unload_labels.size())))
             synthesis.secondary_unload = static_cast<UnloadPolicy>(secondary);
         if (synthesis.allow_secondary && synthesis.secondary_unload == UnloadPolicy::Inactivity) {
-            ImGui::TextUnformatted(ui.text("models.idle_minutes"));
+            ImGui::TextUnformatted(ui.text("models.secondary_idle_minutes"));
             ImGui::SetNextItemWidth(-1);
             ImGui::SliderInt("##secondary-idle-minutes", &draft.secondary_idle_draft, 1, 60);
             if (ImGui::IsItemDeactivatedAfterEdit()) synthesis.secondary_idle_minutes = draft.secondary_idle_draft;
@@ -1342,7 +1424,7 @@ void Provider::draw_diagnostic() {
         ui.text(model_key(model_status.loaded_model)) : "—";
     const auto secondary = service->secondary_model_status();
     const char* secondary_label = secondary.state == ModelState::Ready ? ui.text(model_key(secondary.loaded_model)) :
-        secondary.state == ModelState::Loading ? ui.text("models.loading") :
+        secondary.state == ModelState::Loading ? ui.text("models.secondary_loading") :
         ui.text(!synthesis.allow_secondary && engine.synthesis_limit == 1 ? "models.secondary_blocked" : "models.secondary_unloaded");
     const bool storage_failed = engine_preferences_failed || language_save_failed || !service->preferences_error().empty();
     std::string engine_version;
@@ -1360,6 +1442,7 @@ void Provider::draw_diagnostic() {
         {ui.text("engine.threads"), engine.threads ? std::to_string(engine.threads) : "—"},
         {ui.text("engine.synthesis_limit_effective"), engine.ready && !engine.sleeping ?
                                                    std::to_string(engine.synthesis_limit) : "—"},
+        {ui.text("engine.cache_used"), cache_status_text(engine.cache)},
         {ui.text("engine.memory"), engine_memory_text(engine.resident_bytes)},
         {ui.text("models.primary"), loaded_model},
         {ui.text("diagnostic.model_state"), ui.text(model_state_key(model_status.state))},

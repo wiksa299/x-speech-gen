@@ -1,6 +1,6 @@
 [package]
 name = "xspeak-engine"
-version = "0.1.0-beta.7"
+version = "0.1.0-beta.8"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -16,6 +16,8 @@ ptts = { git = "https://github.com/gradium-ai/xn-ptts", rev = "ece09255bee59e877
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+xn = "0.2.15"
+xn-gemm = { version = "0.20.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Com", "Win32_UI_Shell_Common"] }

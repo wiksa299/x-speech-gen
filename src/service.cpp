@@ -282,7 +282,7 @@ bool model_has_format(const Json& model, const std::string& format) {
 
 struct Service::Impl {
     Impl(fs::path path, fs::path model_root, fs::path settings, std::chrono::milliseconds idle, Json strings,
-         EngineMode initial_mode, unsigned threads, std::shared_ptr<PreferenceWriter> store)
+         EngineMode initial_mode, HelperSettings helper, std::shared_ptr<PreferenceWriter> store)
         : engine(std::move(path), [this] {
               std::lock_guard lock(mutex);
               input_changed = true;
@@ -291,7 +291,7 @@ struct Service::Impl {
              pending_path(preferences.empty() ? fs::path{} : fs::path(preferences).concat(".pending")),
              writer(store ? std::move(store) : pending_path.empty() ? nullptr : std::make_shared<PreferenceWriter>()),
              idle_timeout(idle), ui_strings(std::move(strings)), profile(read_profile_file(preferences)),
-             pending_profile(read_profile_file(pending_path)), mode(initial_mode), requested_threads(threads) {
+             pending_profile(read_profile_file(pending_path)), mode(initial_mode), requested_helper(helper) {
         if (!profile.is_object()) profile = Json::object();
         if (pending_profile.is_object()) pending_profile.erase("model_root");
     }
@@ -333,12 +333,13 @@ struct Service::Impl {
     EngineMode mode;
     bool park_requested = false;
     EngineFailure engine_failure = EngineFailure::None;
-    unsigned requested_threads;
+    HelperSettings requested_helper;
     SynthesisTimeouts synthesis_timeouts;
     unsigned effective_threads = 0;
     std::string engine_version;
     std::string phonon_version;
     std::optional<std::uint64_t> engine_resident_bytes;
+    std::optional<CacheStatus> engine_cache;
     bool memory_sample_requested = false;
     bool input_changed = false;
     bool locale_changed = false;
@@ -379,6 +380,14 @@ struct Service::Impl {
 
     void run();
     bool dispatch_operation(Clock::time_point& deadline);
+    void update_cache_usage(const Json& message) {
+        const auto bytes = message.find("cache_bytes");
+        if (engine_cache && bytes != message.end() && bytes->is_number_unsigned()) {
+            const auto used = bytes->get<std::uint64_t>();
+            if (used <= std::uint64_t(engine_cache->budget_mib) * 1024 * 1024)
+                engine_cache->used_bytes = used;
+        }
+    }
     void finish_synthesis(std::uint32_t status, std::string detail = {}, Json stats = {}) {
         auto& current = *synthesis();
         if (cancellation == current.job.id) {
@@ -629,7 +638,8 @@ void Service::Impl::run() {
             {
                 std::lock_guard lock(mutex);
                 if (!ui_strings.empty()) init["ui_strings"] = ui_strings;
-                init["threads"] = requested_threads;
+                init["threads"] = requested_helper.threads;
+                init["cache_mib"] = requested_helper.cache_mib;
                 locale_changed = false;
                 if (const auto path = profile.find("model_root"); path != profile.end() && path->is_string())
                     init["active_root"] = *path;
@@ -697,6 +707,7 @@ void Service::Impl::run() {
                     auto version = message.value("engine_version", "");
                     auto phonon = message.value("phonon_version", "");
                     const auto threads = message.value("threads", 0u);
+                    const auto cache = message.find("cache_mib");
                     std::lock_guard lock(mutex);
                     if (mode != EngineMode::Enabled || park_requested) continue;
                     if (!ready() || catalog != message["catalog"] || models.path != path) {
@@ -717,6 +728,9 @@ void Service::Impl::run() {
                     phonon_version = std::move(phonon);
                     effective_threads = threads;
                     engine_resident_bytes.reset();
+                    engine_cache.reset();
+                    if (cache != message.end() && cache->is_number_unsigned() && *cache <= 256u)
+                        engine_cache = CacheStatus{0, cache->get<unsigned>()};
                     continue;
                 }
                 if (type == "preloaded") {
@@ -733,6 +747,7 @@ void Service::Impl::run() {
                     preload_error = detail.is_string() ? detail.get<std::string>() : std::string{};
                     if (!preload_error.empty()) record_incident(IncidentSource::Model, XSPEAK_ENGINE_ERROR);
                     awaiting_first_synthesis = !loaded_model.empty() && preload_error.empty();
+                    update_cache_usage(message);
                     idle_since = Clock::now();
                     continue;
                 }
@@ -799,6 +814,7 @@ void Service::Impl::run() {
                         if (actual_model != loaded_model) awaiting_first_synthesis = false;
                         loaded_model = std::move(actual_model);
                         model_loading = false;
+                        update_cache_usage(message);
                     }
                     finish_synthesis(status, std::move(detail), std::move(stats));
                 }
@@ -831,9 +847,9 @@ void Service::Impl::run() {
 }
 
 Service::Service(fs::path engine, fs::path root, fs::path preferences, std::chrono::milliseconds idle_timeout,
-                 Json ui_strings, EngineMode engine_mode, unsigned threads, std::shared_ptr<PreferenceWriter> writer)
+                 Json ui_strings, EngineMode engine_mode, HelperSettings helper, std::shared_ptr<PreferenceWriter> writer)
     : impl_(std::make_unique<Impl>(std::move(engine), std::move(root), std::move(preferences),
-                                  idle_timeout, std::move(ui_strings), engine_mode, threads, std::move(writer))) {
+                                  idle_timeout, std::move(ui_strings), engine_mode, helper, std::move(writer))) {
     impl_->worker = std::thread([state = impl_.get()] {
         try { state->run(); }
         catch (const std::exception&) {
@@ -957,11 +973,11 @@ ModelStatus Service::model_status() const {
 EngineStatus Service::engine_status(std::uint64_t* epoch) const {
     std::lock_guard lock(impl_->mutex);
     if (epoch) *epoch = impl_->failure_epoch;
-    const auto resident_bytes = impl_->ready() && !impl_->sleeping() && !impl_->engine.failed() ?
-        impl_->engine_resident_bytes : std::nullopt;
+    const bool running = impl_->ready() && !impl_->sleeping() && !impl_->engine.failed();
     return {impl_->ready(), impl_->restarting(), impl_->can_restart(), impl_->mode, impl_->sleeping(),
             impl_->can_change_mode(), impl_->engine_version, impl_->phonon_version, impl_->effective_threads,
-            impl_->engine_failure, resident_bytes};
+            impl_->engine_failure, running ? impl_->engine_resident_bytes : std::nullopt,
+            running ? impl_->engine_cache : std::nullopt};
 }
 void Service::request_engine_memory_sample() {
     std::lock_guard lock(impl_->mutex);
@@ -995,9 +1011,9 @@ bool Service::set_engine_mode(EngineMode mode) {
     impl_->changed.notify_one();
     return true;
 }
-void Service::set_engine_threads(unsigned threads) {
+void Service::set_helper_settings(HelperSettings settings) {
     std::lock_guard lock(impl_->mutex);
-    impl_->requested_threads = threads;
+    impl_->requested_helper = settings;
 }
 void Service::set_launch_root(std::string path) {
     std::lock_guard lock(impl_->mutex);
@@ -1089,29 +1105,29 @@ struct EnginePool::Impl {
     std::array<std::optional<Assignment>, 2> active;
     std::deque<Event> events;
     std::uint64_t next_id = 1;
-    unsigned threads, limit;
-    unsigned requested_threads, requested_limit;
+    HelperSettings helper, requested_helper;
+    unsigned limit, requested_limit;
     SynthesisTimeouts timeouts;
     ModelPolicy policy;
     std::optional<std::chrono::milliseconds> primary_idle = Service::default_idle_timeout;
 
-    Impl(fs::path executable, fs::path root, Json strings, unsigned threads, unsigned limit)
+    Impl(fs::path executable, fs::path root, Json strings, HelperSettings helper, unsigned limit)
         : executable(std::move(executable)), root(std::move(root)), ui_strings(std::move(strings)),
-          threads(threads), limit(std::min(threads, limit)), requested_threads(threads), requested_limit(limit) {}
+          helper(helper), requested_helper(helper), limit(limit), requested_limit(limit) {}
 
     bool needs_secondary(const SynthesisJob& job) const {
         return job.secondary_only || job.model != policy.default_model;
     }
     unsigned active_count() const { return unsigned(active[0].has_value()) + unsigned(active[1].has_value()); }
-    unsigned secondary_threads() const { return limit == 2 ? threads / 2 : threads; }
 };
 
 EnginePool::EnginePool(fs::path engine, fs::path root, fs::path preferences, Json ui_strings,
-                       EngineMode mode, unsigned threads, unsigned synthesis_limit, std::shared_ptr<PreferenceWriter> writer)
+                       EngineMode mode, HelperSettings helper, unsigned synthesis_limit,
+                       std::shared_ptr<PreferenceWriter> writer)
     : primary_(engine, root, std::move(preferences), Service::default_idle_timeout, ui_strings, mode,
-               synthesis_limit == 2 && threads > 1 ? threads - threads / 2 : threads, std::move(writer)),
+               helper, std::move(writer)),
       impl_(std::make_unique<Impl>(std::move(engine), std::move(root), std::move(ui_strings),
-                                  threads, synthesis_limit)) {}
+                                  helper, synthesis_limit)) {}
 
 EnginePool::~EnginePool() = default;
 
@@ -1238,9 +1254,11 @@ void EnginePool::dispatch() {
     const auto primary = primary_.engine_status(&epoch);
     account_primary_failure(epoch);
     if (primary.mode != EngineMode::Enabled) return;
-    if (!impl_->queue.empty() && impl_->active_count() == 0 && primary.sleeping &&
-        (!impl_->secondary || !impl_->secondary->ready() || impl_->secondary->engine_status().sleeping))
-        apply_engine_settings();
+    if (!impl_->queue.empty() && impl_->active_count() == 0 && primary.sleeping) {
+        const auto secondary = impl_->secondary ? std::optional{impl_->secondary->engine_status()} : std::nullopt;
+        if (!secondary || secondary->sleeping || secondary->mode != EngineMode::Enabled)
+            apply_engine_settings();
+    }
 
     bool secondary_needed = false;
     auto& jobs = impl_->queue;
@@ -1257,7 +1275,7 @@ void EnginePool::dispatch() {
             secondary_needed = true;
             if (!impl_->secondary) {
                 impl_->secondary = std::make_unique<Service>(impl_->executable, impl_->root, fs::path{},
-                    Service::default_idle_timeout, impl_->ui_strings, EngineMode::Suspended, impl_->secondary_threads());
+                    Service::default_idle_timeout, impl_->ui_strings, EngineMode::Suspended, impl_->helper);
                 impl_->secondary->set_synthesis_timeouts(impl_->timeouts);
             }
             auto& secondary = *impl_->secondary;
@@ -1329,13 +1347,21 @@ EngineStatus EnginePool::engine_status() const {
     if (impl_->secondary) {
         const auto extra = impl_->secondary->engine_status();
         if (extra.ready && !extra.sleeping) {
-            if (status.sleeping) status.resident_bytes = extra.resident_bytes;
-            else if (status.resident_bytes && extra.resident_bytes) *status.resident_bytes += *extra.resident_bytes;
-            else status.resident_bytes.reset();
+            if (!status.ready || status.sleeping) {
+                status.threads = extra.threads;
+                status.resident_bytes = extra.resident_bytes;
+                status.cache = extra.cache;
+            } else {
+                if (status.resident_bytes && extra.resident_bytes) *status.resident_bytes += *extra.resident_bytes;
+                else status.resident_bytes.reset();
+                if (status.cache && extra.cache && status.cache->budget_mib == extra.cache->budget_mib) {
+                    status.cache->used_bytes += extra.cache->used_bytes;
+                    ++status.cache->helpers;
+                } else status.cache.reset();
+            }
             status.sleeping = false;
         }
     }
-    if (status.ready && !status.sleeping && (impl_->limit > 1 || !status.threads)) status.threads = impl_->threads;
     return status;
 }
 
@@ -1345,10 +1371,10 @@ void EnginePool::request_engine_memory_sample() {
 }
 
 void EnginePool::apply_engine_settings() {
-    impl_->threads = impl_->requested_threads;
-    impl_->limit = std::min(impl_->threads, impl_->requested_limit);
-    primary_.set_engine_threads(impl_->limit == 2 ? impl_->threads - impl_->secondary_threads() : impl_->threads);
-    if (impl_->secondary) impl_->secondary->set_engine_threads(impl_->secondary_threads());
+    impl_->helper = impl_->requested_helper;
+    impl_->limit = impl_->requested_limit;
+    primary_.set_helper_settings(impl_->helper);
+    if (impl_->secondary) impl_->secondary->set_helper_settings(impl_->helper);
 }
 
 void EnginePool::park_secondary() {
@@ -1374,8 +1400,12 @@ bool EnginePool::set_engine_mode(EngineMode mode) {
     return true;
 }
 
-void EnginePool::set_engine_threads(unsigned threads) { impl_->requested_threads = threads; }
+void EnginePool::set_helper_settings(HelperSettings settings) { impl_->requested_helper = settings; }
 void EnginePool::set_synthesis_limit(unsigned limit) { impl_->requested_limit = limit; }
+bool EnginePool::settings_pending() const {
+    return impl_->requested_helper.threads != impl_->helper.threads ||
+        impl_->requested_helper.cache_mib != impl_->helper.cache_mib || impl_->requested_limit != impl_->limit;
+}
 
 void EnginePool::set_synthesis_timeouts(SynthesisTimeouts timeouts) {
     impl_->timeouts = timeouts;

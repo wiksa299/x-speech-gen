@@ -2,7 +2,7 @@
 
 X-Speech Speak is a local text-to-speech provider for X-Plane 12.4.4 and later. Other plugins can use it for announcements, copilot replies, and spoken checklists. Gradium Phonon runs on the CPU. Complete packages include the models and voices for offline use.
 
-Version **0.1.0-beta.7** targets testing in X-Plane on Windows x64 (x86-64-v3). It uses Phonon 0.8.0 to reduce clicks at the start of synthesized segments. The ABI v1 capabilities response reports the current voice, language, radio profile and synthesis defaults, plus whether the default model can be served. The complete beta package includes all three Q8 Phonon models and their voice catalog. In-simulator validation is pending. The planned platforms for the stable release are Windows and Linux with an x86-64-v3 CPU, and macOS 15 or later on Apple Silicon and Intel.
+Version **0.1.0-beta.8** targets testing in X-Plane on Windows x64 (x86-64-v3). It uses Phonon 0.8.0 and adds per-helper CPU and cache settings. The ABI v1 capabilities response reports the current voice, language, radio profile and synthesis defaults, plus whether the default model can be served. The complete beta package includes all three Q8 Phonon models and their voice catalog. In-simulator validation is pending. The planned platforms for the stable release are Windows and Linux with an x86-64-v3 CPU, and macOS 15 or later on Apple Silicon and Intel.
 
 GitHub Actions produces build artifacts for the plugins and helper. Use the [packaging steps](#package-a-build) to assemble a complete offline ZIP with the models and voices.
 
@@ -46,37 +46,41 @@ The text fields accept copy and paste from the system clipboard. Clipboard opera
 
 The main window opens at 660 units wide and can be resized down to 480. Buttons wrap when room runs out, and model loading settings stack in narrower windows.
 
-The **Engine** card shows whether the helper is starting, ready, on standby, suspended, disabled, or unavailable. If a launch fails or the helper disconnects or times out, the card displays the reason while the provider retries automatically. **Enable engine** is on by default. Turning it off stops the helper, releases the model, and prevents startup on subsequent simulator launches. **Suspend engine** stops it for the current plugin session. Select **Resume** to make it available again. These controls and **Restart engine** are available once work in progress has finished. A suspended or disabled provider returns `XSPEAK_UNAVAILABLE` for synthesis and still offers Activity and Diagnostics.
+The **Engine** card shows whether the helper is starting, ready, on standby, suspended, disabled, or unavailable. If a launch fails or the helper disconnects or times out, the card displays the reason while the provider retries automatically. The engine is enabled by default. **Disable engine** stops both helpers, releases their models, and prevents startup on subsequent simulator launches. Select **Enable engine** to make it available again. **Suspend engine** stops the helpers for the current plugin session. Select **Resume** to start again. These controls and **Restart engine** are available once work in progress has finished. A suspended or disabled provider returns `XSPEAK_UNAVAILABLE` for synthesis and still offers Activity and Diagnostics.
 
-**CPU threads** defaults to two, or one on a system with a single available thread. The selector is limited by the host's logical CPU count. **Simultaneous syntheses** defaults to one. Select two to let a second helper generate audio while the primary helper is busy. In this mode both helpers share the configured thread budget. A one-thread budget limits synthesis to one at a time. The settings take effect on engine startup. Use **Restart engine** to apply them immediately when idle. X-Plane's preferences folder stores these engine settings in `X-Speech-Speak-engine.json`.
+**Threads per helper** defaults to two. The setting controls both xn and Rayon within each helper. **Parallel helpers** defaults to one, so requests for either model share a single queue and only one runs at a time. Select two to allow a second helper to generate audio while the primary helper is busy. The displayed total is the per-helper count multiplied by the number of helpers allowed to run in parallel. Speak caps this total at the host's logical CPU count.
 
-**Wait for first audio block** defaults to **6 seconds** from the time a request leaves the queue. It covers text preparation and any model or voice loading. **Wait between audio blocks** defaults to **3 seconds**. It restarts after each block received from Phonon and also covers the wait for the final reply. Both settings apply to streaming and complete delivery. An edit takes effect at the start of the next synthesis without an engine restart.
+**xn cache per helper** sets the memory limit for packed model weights retained by each helper. It defaults to **16 MiB** and offers **0, 16, 32, 64, and 256 MiB**. A value of **0** disables this cache. Diagnostics shows the usage and combined budget of the running helpers, updated after model preparation and synthesis.
+
+The thread, helper and cache settings take effect on engine startup. Use **Restart engine** to apply them while the engine is idle. X-Plane's preferences folder stores these engine settings in `X-Speech-Speak-engine.json`.
+
+**First audio block timeout** defaults to **6 seconds** from the time a request leaves the queue. It covers text preparation and any model or voice loading. **Timeout between audio blocks** defaults to **3 seconds**. It restarts after each block received from Phonon and also covers the wait for the final reply. Both settings apply to streaming and complete delivery. An edit takes effect at the start of the next synthesis without an engine restart.
 
 **Engine RAM (models included)** shows the combined resident memory of the running helpers in MiB. Resident memory can include shared pages in each process. Speak samples it every two seconds while the settings window is open. The Engine card and Diagnostics share the same reading. A dash appears when the helpers are stopped or the reading is unavailable.
 
 ### Model loading and unloading
 
-Select a model in the **Models** card, then click **Use this model** to save it as the default. Until you confirm, local previews and client requests that inherit the default use the previous selection. Compatible speech language and voice settings carry over.
+Select a model in the **Models** card, then click **Set as primary model** to save it as the default. Until you confirm, local previews and client requests that inherit the default use the previous selection. Compatible speech language and voice settings carry over.
 If saved speech settings are incompatible with an available model, the provider restores a compatible language and voice.
 The provider owns `X-Speech-Speak.json` and writes it in the background. It journals synthesis edits in `X-Speech-Speak.json.pending` before committing them and removes the journal after saving the matching revision. Speak finishes pending local writes on shutdown and replays a remaining journal at startup, including when the engine is disabled. An invalid value in the saved settings falls back to its default. Other settings are still restored.
 
-The card also names the primary model currently loaded in memory. **Weight format (all models)** defaults to **Q8**, which is included with the three models in complete packages. Select **F32** when the requested model has Safetensors weights. The selected format applies to both helpers. A request for a model without that format receives `XSPEAK_MODEL_UNAVAILABLE`.
+The card shows one line per loaded model in its upper-right corner and identifies the secondary model when present. **Quantization (all models)** defaults to **Q8**, which is included with the three models in complete packages. Select **F32** when the requested model has Safetensors weights. The selected format applies to both helpers. A request for a model without that format receives `XSPEAK_MODEL_UNAVAILABLE`.
 
-**Load model** defaults to **On first use**. **On plugin activation** prepares the default model and voice in the background at startup and after you confirm a model or weight format change, or change the default voice. Preloading produces no audio.
+**Load primary model** defaults to **On first use**. **On engine start** prepares the default model and voice in the background at startup and after you confirm a model or quantization change, or change the default voice. Preloading produces no audio.
 
-**Unload model** offers three policies.
+**Unload primary model** offers three policies.
 
 | Policy | When the helper releases the model |
 | --- | --- |
-| **After each use** | When the synthesis queue becomes empty. A model preloaded at activation stays ready for the first synthesis. |
-| **On plugin deactivation** | When the provider is disabled or X-Plane exits. |
+| **After each use** | When the synthesis queue becomes empty. A model preloaded at startup stays ready for the first synthesis. |
+| **When the engine stops** | When you disable, suspend, or restart the engine, disable the provider, or exit X-Plane. |
 | **After inactivity** | Once the queue is idle for the selected **1–60 minutes**. The default is **5 minutes**. |
 
 The provider keeps the model catalog available after unloading. On standby, the next synthesis wakes the helper and loads the requested model. Re-enabling, resuming, or restarting the engine applies the configured load policy.
 
 **Allow clients to load another model** is off by default. When enabled, the secondary helper loads the client’s requested model on first use. It can retain one model at a time. Requests for a different model wait for the secondary helper to finish, then replace its model. The primary helper continues using the saved default. The secondary helper can also serve the default model when two syntheses are enabled and the primary helper is busy.
 
-**Unload secondary model** controls how long the secondary helper keeps its last model loaded. **After each use** is the default and releases it when it has no more work. **After inactivity** keeps it for **1–60 minutes**. **When the engine is disabled** retains it while the engine stays active or until it needs to load a different model. When model overrides are disabled, the secondary helper releases any extra copy of the default model after use. Suspension, restart, and plugin deactivation stop both helpers.
+**Unload secondary model** controls how long the secondary helper keeps its last model loaded. **After each use** is the default and releases it when it has no more work. **After inactivity** keeps it for **1–60 minutes**. **When the engine stops** retains it while the engine stays active or until it needs to load a different model. When model overrides are disabled, the secondary helper releases any extra copy of the default model after use.
 
 ### Synthesis defaults
 

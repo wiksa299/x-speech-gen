@@ -42,6 +42,17 @@ struct ModelStatus {
 
 enum class EngineMode { Enabled, Suspended, Disabled };
 enum class EngineFailure { None, Launch, Connection, Timeout, Internal };
+struct HelperSettings {
+    unsigned threads = 2;
+    unsigned cache_mib = 16;
+};
+
+struct CacheStatus {
+    std::uint64_t used_bytes;
+    unsigned budget_mib;
+    unsigned helpers = 1;
+};
+
 struct EngineStatus {
     bool ready;
     bool restarting;
@@ -54,6 +65,7 @@ struct EngineStatus {
     unsigned threads;
     EngineFailure failure;
     std::optional<std::uint64_t> resident_bytes;
+    std::optional<CacheStatus> cache;
     unsigned synthesis_limit = 1;
 };
 
@@ -95,7 +107,7 @@ public:
     static constexpr auto default_idle_timeout = std::chrono::minutes(5);
     Service(fs::path engine, fs::path root, fs::path preferences = {},
             std::chrono::milliseconds idle_timeout = default_idle_timeout, Json ui_strings = Json::object(),
-            EngineMode engine_mode = EngineMode::Enabled, unsigned threads = 2,
+            EngineMode engine_mode = EngineMode::Enabled, HelperSettings helper = {},
             std::shared_ptr<PreferenceWriter> writer = {});
     ~Service();
     Service(const Service&) = delete;
@@ -115,7 +127,7 @@ public:
     void request_engine_memory_sample();
     bool restart_engine();
     bool set_engine_mode(EngineMode mode);
-    void set_engine_threads(unsigned threads);
+    void set_helper_settings(HelperSettings settings);
     void set_launch_root(std::string path);
     void set_synthesis_timeouts(SynthesisTimeouts timeouts);
     std::vector<Incident> recent_incidents() const;
@@ -152,7 +164,7 @@ struct ModelPolicy {
 class EnginePool {
 public:
     EnginePool(fs::path engine, fs::path root, fs::path preferences, Json ui_strings,
-               EngineMode mode, unsigned threads, unsigned synthesis_limit,
+               EngineMode mode, HelperSettings helper, unsigned synthesis_limit,
                std::shared_ptr<PreferenceWriter> writer = {});
     ~EnginePool();
 
@@ -174,8 +186,9 @@ public:
     void request_engine_memory_sample();
     bool restart_engine();
     bool set_engine_mode(EngineMode mode);
-    void set_engine_threads(unsigned threads);
+    void set_helper_settings(HelperSettings settings);
     void set_synthesis_limit(unsigned limit);
+    bool settings_pending() const;
     void set_synthesis_timeouts(SynthesisTimeouts timeouts);
     std::vector<Incident> recent_incidents() const;
     void set_idle_timeout(std::optional<std::chrono::milliseconds> timeout);

@@ -521,9 +521,12 @@ impl Engine {
     }
 }
 
-fn configure_threads(requested: Option<usize>) -> Result<usize> {
+fn configure_engine(requested: Option<usize>, cache_mib: Option<usize>) -> Result<usize> {
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     let threads = requested.unwrap_or(2).clamp(1, available);
+    // xn sets RAYON_NUM_THREADS as well. Call it before any helper threads exist.
+    xn::set_num_threads(threads);
+    xn_gemm::packed_cache::set_budget_mb(cache_mib.unwrap_or(16).min(256));
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build_global()?;
@@ -562,7 +565,7 @@ fn main() -> Result<()> {
         );
         Ok(())
     } else if args.len() == 4 && args[0] == "check" {
-        configure_threads(None)?;
+        configure_engine(None, None)?;
         let mut engine = Engine::open(PathBuf::from(&args[1]))?;
         let request: transport::Request = serde_json::from_reader(fs::File::open(&args[2])?)?;
         let mut wav = hound::WavWriter::create(
