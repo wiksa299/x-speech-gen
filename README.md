@@ -2,7 +2,7 @@
 
 X-Speech Speak is a local text-to-speech provider for X-Plane 12.4.4 and later. Other plugins can use it for announcements, copilot replies, and spoken checklists. Gradium Phonon runs on the CPU. Complete packages include the models and voices for offline use.
 
-Version **0.1.0-beta.8** targets testing in X-Plane on Windows x64 (x86-64-v3). It uses Phonon 0.8.0 and adds per-helper CPU and cache settings. The ABI v1 capabilities response reports the current voice, language, radio profile and synthesis defaults, plus whether the default model can be served. The complete beta package includes all three Q8 Phonon models and their voice catalog. In-simulator validation is pending. The planned platforms for the stable release are Windows and Linux with an x86-64-v3 CPU, and macOS 15 or later on Apple Silicon and Intel.
+Version **0.1.0-beta.9** targets testing in X-Plane on Windows x64 (x86-64-v3). It aligns synthesis settings, shows color-coded request outcomes in Activity, and opens settings help when you hover over a label. It uses Phonon 0.8.0 with per-helper CPU and cache settings. The ABI v1 capabilities response reports the current voice, language, radio profile and synthesis defaults, plus whether the default model can be served. The complete beta package includes all three Q8 Phonon models and their voice catalog. In-simulator validation is pending. The planned platforms for the stable release are Windows and Linux with an x86-64-v3 CPU, and macOS 15 or later on Apple Silicon and Intel.
 
 GitHub Actions produces build artifacts for the plugins and helper. Use the [packaging steps](#package-a-build) to assemble a complete offline ZIP with the models and voices.
 
@@ -22,9 +22,9 @@ GitHub Actions produces build artifacts for the plugins and helper. Use the [pac
 
 Complete packages include the shared [Phonon Voices](https://huggingface.co/gradium/phonon-voices) catalog and the three Q8 models. Find voices by language, accent, or ID.
 
-### Interface language
+### Interface Language
 
-In the **Interface language** card at the bottom of **Settings**, select **Follow X-Plane** (the default), **English**, **Français**, or **Español**. This updates both plugins and saves the choice in `X-Speech-Speak-ui.json` in X-Plane’s preferences folder. With **Follow X-Plane** selected, the plugins use the simulator language when enabled.
+In the **Interface Language** card at the bottom of **Settings**, select **Follow X-Plane** (the default), **English**, **Français**, or **Español**. This updates both plugins and saves the choice in `X-Speech-Speak-ui.json` in X-Plane’s preferences folder. With **Follow X-Plane** selected, the plugins use the simulator language when enabled.
 
 The voice preview uses the selected **speech** language. Select the multilingual model and a Spanish voice to hear the Spanish sample while using the French interface. Client requests keep their own speech language and radio profile.
 
@@ -44,7 +44,7 @@ The text fields accept copy and paste from the system clipboard. Clipboard opera
 
 ### Engine controls
 
-The main window opens at 660 units wide and can be resized down to 480. Buttons wrap when room runs out, and model loading settings stack in narrower windows.
+The main window opens at 720 × 610 and can be resized down to 480 units wide. Buttons wrap when room runs out, and model loading settings stack in narrower windows.
 
 The **Engine** card shows whether the helper is starting, ready, on standby, suspended, disabled, or unavailable. If a launch fails or the helper disconnects or times out, the card displays the reason while the provider retries automatically. The engine is enabled by default. **Disable engine** stops both helpers, releases their models, and prevents startup on subsequent simulator launches. Select **Enable engine** to make it available again. **Suspend engine** stops the helpers for the current plugin session. Select **Resume** to start again. These controls and **Restart engine** are available once work in progress has finished. A suspended or disabled provider returns `XSPEAK_UNAVAILABLE` for synthesis and still offers Activity and Diagnostics.
 
@@ -82,19 +82,19 @@ The provider keeps the model catalog available after unloading. On standby, the 
 
 **Unload secondary model** controls how long the secondary helper keeps its last model loaded. **After each use** is the default and releases it when it has no more work. **After inactivity** keeps it for **1–60 minutes**. **When the engine stops** retains it while the engine stays active or until it needs to load a different model. When model overrides are disabled, the secondary helper releases any extra copy of the default model after use.
 
-### Synthesis defaults
+### Synthesis Defaults
 
-The **Synthesis defaults** card lets you set temperature, seed, duration adjustment, the token limit per segment, and output gain. Guidance stays at 1 for the bundled models. Hover over a setting for its range and effect. **Restore defaults** resets the card. Client plugins can override individual options in a synthesis request.
+The **Synthesis Defaults** card lets you set temperature, seed, duration adjustment, the token limit per segment, and output gain. Guidance stays at 1 for the bundled models. Hover over a setting’s label for its range and effect. **Restore defaults** resets the card. Client plugins can override individual options in a synthesis request.
 
-### Models folder
+### Models Folder
 
-**Settings → Models folder** shows the active folder. Enter an absolute path or use **Browse…** on Windows to fill the field, then select **Apply**. Browsing runs in a separate process, so clients can still request speech while the dialog is open. While you edit a different path, the active folder is shown directly below the path field. Choose the parent of `models/`. The folder must contain at least one supported Phonon pack. Keep `voices.jsonl` and `voices/` alongside `models/` to use the voice catalog and synthesize languages other than English. An oversized voice catalog is rejected with an error in the Models folder card. A failed change leaves the active folder and catalog in place.
+**Settings → Models Folder** shows the active folder. Enter an absolute path or use **Browse…** on Windows to fill the field, then select **Apply**. Browsing runs in a separate process, so clients can still request speech while the dialog is open. While you edit a different path, the active folder is shown directly below the path field. Choose the parent of `models/`. The folder must contain at least one supported Phonon pack. Keep `voices.jsonl` and `voices/` alongside `models/` to use the voice catalog and synthesize languages other than English. An oversized voice catalog is rejected with an error in the **Models Folder** card. A failed change leaves the active folder and catalog in place.
 
 If the startup catalog cannot be read, Settings shows the error. Use **Rescan** after repairing or adding files, or choose a different folder. **Use default** restores the plugin folder or the path supplied in `XSPEAK_MODEL_ROOT`. The helper validates the new folder first. The provider saves the confirmed path together with the synthesis profile, then activates the folder and updates the catalog. If saving fails, the previous folder stays active. An auxiliary restart uses the provider’s settings. Restart the plugin to reload edits made directly to the preferences file. Wait until client requests finish before changing folders.
 
 ### Activity and diagnostics
 
-In **Activity**, open **Client plugins** to see the currently enabled plugins that have had a synthesis request accepted since the provider was enabled. The delivery filter applies to the request history.
+In **Activity**, open **Client plugins** to see the currently enabled plugins that have had a synthesis request accepted since the provider was enabled. Each history card shows its status on the right. Green marks successful requests, red marks errors and interruptions, and gray marks cancellations. Expand a card for timings, delivered audio, or error details. The delivery filter applies to the history.
 
 The provider’s **Diagnostics** tab shows the plugin, X-Plane, SDK, Phonon and helper versions, ABI, effective CPU threads, engine RAM, engine and model state, PCM format, settings storage status, and up to eight recent incidents. **Copy diagnostics** writes these technical fields and incident codes to the system clipboard. On Linux the clipboard button uses `wl-copy` on Wayland or `xclip` on X11. The separate **X-Speech Speak Diagnostic** plugin still serves as a test client for both audio delivery modes.
 

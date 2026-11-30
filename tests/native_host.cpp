@@ -422,8 +422,10 @@ int main(int argc, char** argv) {
     const auto engine_preferences = root / "X-Speech-Speak-engine.json";
     std::ofstream(engine_preferences) << R"({"enabled":false,"cpu_threads":1})";
     load(1, argv[1], root / "64" / fs::u8path(argv[1]).filename());
-    require(plugins[1].window.right - plugins[1].window.left == 660 && provider_minimum_width == 480,
-        "Provider window must open at 660 and keep a minimum width of 480");
+    const auto& provider_window = plugins[1].window;
+    require(provider_window.right - provider_window.left == 720 &&
+        provider_window.top - provider_window.bottom == 610 && provider_minimum_width == 480,
+        "Provider window must open at 720 by 610 and keep a minimum width of 480");
     plugins[3].enabled = true;
     for (int attempt = 0; attempt < 30; ++attempt) {
         pump();

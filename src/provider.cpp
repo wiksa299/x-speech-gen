@@ -497,7 +497,7 @@ void Provider::enable() {
     interface_language = requested_language = read_interface_language(locale_preferences);
     auto models = root;
     if (const char* override_root = std::getenv("XSPEAK_MODEL_ROOT")) models = fs::u8path(override_root);
-    window = std::make_unique<Window>([this] { draw(); }, 660, 610, root / "NotoSans-Regular.ttf", true, 480);
+    window = std::make_unique<Window>([this] { draw(); }, 720, 610, root / "NotoSans-Regular.ttf", true, 480);
     window->load_locale(ui, root, interface_language);
     player = std::make_unique<Player>();
     auto preferences = fs::u8path(prefs).parent_path() / "X-Speech-Speak.json";
@@ -921,7 +921,6 @@ void Provider::draw_engine_settings() {
             }
             ImGui::EndCombo();
         }
-        wrapped_item_tooltip(ui.text("engine.threads_hint"));
         const auto total = ui.format("engine.thread_total", {
             {"count", std::to_string(updated.helper.threads * updated.synthesis_limit)},
             {"available", std::to_string(available_threads)}});
@@ -937,7 +936,6 @@ void Provider::draw_engine_settings() {
             updated.helper.threads = std::min(updated.helper.threads, available_threads / updated.synthesis_limit);
             edited = true;
         }
-        wrapped_item_tooltip(ui.text("engine.parallel_hint"));
         if (columns) ImGui::EndTable();
 
         settings_label("engine.cache", "engine.cache_hint");
@@ -953,7 +951,6 @@ void Provider::draw_engine_settings() {
             }
             ImGui::EndCombo();
         }
-        wrapped_item_tooltip(ui.text("engine.cache_hint"));
         if (engine.ready && !engine.sleeping && service->settings_pending()) {
             ImGui::PushStyleColor(ImGuiCol_Text, status_amber);
             ImGui::TextWrapped("%s", ui.text("engine.restart_hint"));
@@ -979,7 +976,6 @@ void Provider::draw_engine_settings() {
             ImGui::SetNextItemWidth(84.f);
             ImGui::InputInt(field.id, &field.draft, 0);
             const bool commit = ImGui::IsItemDeactivatedAfterEdit();
-            wrapped_item_tooltip(ui.text(field.tooltip));
             ImGui::SameLine();
             ImGui::TextUnformatted("s");
             if (!commit) return;
@@ -1081,7 +1077,6 @@ void Provider::draw_model_settings(bool ready) {
             const std::string requested = format_index == 0 ? "q8" : "safetensors";
             draft.pending_weight_format = requested == synthesis.weight_format ? std::string{} : requested;
         }
-        wrapped_item_tooltip(ui.text("models.quantization_hint"));
         if (columns) ImGui::EndTable();
         if (catalog_cache.is_object() && (!draft.pending_model.empty() || !draft.pending_weight_format.empty())) {
             const auto& candidate = draft.pending_model.empty() ? synthesis.model : draft.pending_model;
@@ -1136,7 +1131,9 @@ void Provider::draw_model_settings(bool ready) {
         }
         ImGui::BeginDisabled(service->busy() || !owners.empty());
         ImGui::Checkbox(ui.label("models.allow_secondary"), &synthesis.allow_secondary);
-        wrapped_item_tooltip(ui.text("models.secondary_hint"));
+        const auto label_left = ImGui::GetItemRectMin().x + ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x;
+        if (ImGui::GetMousePos().x >= label_left)
+            wrapped_item_tooltip(ui.text("models.secondary_hint"));
         ImGui::EndDisabled();
         ImGui::BeginDisabled(!synthesis.allow_secondary);
         int secondary = static_cast<int>(synthesis.secondary_unload);
@@ -1164,43 +1161,58 @@ void Provider::draw_generation_settings(bool ready) {
         ImGui::BeginDisabled(!ready);
         const bool columns = ImGui::GetContentRegionAvail().x >= 430.f &&
             ImGui::BeginTable("generation-options", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame);
-        const auto field = [&](const char* label) {
+        const auto draw_pair = [&](const char* left, const char* left_hint, const char* right, const char* right_hint,
+                                   auto draw_left, auto draw_right) {
+            if (columns) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                settings_label(left, left_hint);
+                ImGui::TableNextColumn();
+                settings_label(right, right_hint);
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+            } else {
+                settings_label(left, left_hint);
+            }
+            ImGui::SetNextItemWidth(std::min(180.f, ImGui::GetContentRegionAvail().x));
+            draw_left();
             if (columns) ImGui::TableNextColumn();
-            ImGui::TextUnformatted(ui.text(label));
-            ImGui::SetNextItemWidth(180.f);
+            else settings_label(right, right_hint);
+            ImGui::SetNextItemWidth(std::min(180.f, ImGui::GetContentRegionAvail().x));
+            draw_right();
         };
-        const auto draw_float = [&](const char* label, const char* id, const char* help,
-                                    float& saved, float& draft, SynthesisRange<float> range) {
-            field(label);
+        const auto draw_float = [&](const char* id, float& saved, float& draft, SynthesisRange<float> range) {
             ImGui::InputFloat(id, &draft, 0.f, 0.f, "%.3f");
             if (ImGui::IsItemDeactivatedAfterEdit()) {
                 if (range.contains(draft)) saved = draft;
                 else draft = saved;
             }
-            wrapped_item_tooltip(ui.text(help));
         };
-        draw_float("generation.temperature", "##temperature", "generation.temperature_hint",
-                   synthesis.generation.temperature, draft.generation_draft.temperature, synthesis_limits::temperature);
-        field("generation.seed");
-        ImGui::InputScalar("##seed", ImGuiDataType_U64, &draft.generation_draft.seed);
-        if (ImGui::IsItemDeactivatedAfterEdit()) synthesis.generation.seed = draft.generation_draft.seed;
-        wrapped_item_tooltip(ui.text("generation.seed_hint"));
-        draw_float("generation.duration", "##duration", "generation.duration_hint",
-                   synthesis.generation.duration, draft.generation_draft.duration, synthesis_limits::duration);
-        field("generation.tokens");
-        ImGui::InputInt("##max-tokens", &draft.generation_draft.tokens, 0);
-        if (ImGui::IsItemDeactivatedAfterEdit()) {
-            if (synthesis_limits::tokens.contains(draft.generation_draft.tokens))
-                synthesis.generation.tokens = draft.generation_draft.tokens;
-            else draft.generation_draft.tokens = synthesis.generation.tokens;
-        }
-        wrapped_item_tooltip(ui.text("generation.tokens_hint"));
-        draw_float("generation.gain", "##gain", "generation.gain_hint",
-                   synthesis.generation.gain, draft.generation_draft.gain, synthesis_limits::gain);
-        field("generation.guidance");
-        int guidance = 1;
-        ImGui::InputInt("##guidance", &guidance, 0, 0, ImGuiInputTextFlags_ReadOnly);
-        wrapped_item_tooltip(ui.text("generation.guidance_hint"));
+        draw_pair("generation.temperature", "generation.temperature_hint", "generation.seed", "generation.seed_hint", [&] {
+            draw_float("##temperature", synthesis.generation.temperature,
+                       draft.generation_draft.temperature, synthesis_limits::temperature);
+        }, [&] {
+            ImGui::InputScalar("##seed", ImGuiDataType_U64, &draft.generation_draft.seed);
+            if (ImGui::IsItemDeactivatedAfterEdit()) synthesis.generation.seed = draft.generation_draft.seed;
+        });
+        draw_pair("generation.duration", "generation.duration_hint", "generation.tokens", "generation.tokens_hint", [&] {
+            draw_float("##duration", synthesis.generation.duration,
+                       draft.generation_draft.duration, synthesis_limits::duration);
+        }, [&] {
+            ImGui::InputInt("##max-tokens", &draft.generation_draft.tokens, 0);
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                if (synthesis_limits::tokens.contains(draft.generation_draft.tokens))
+                    synthesis.generation.tokens = draft.generation_draft.tokens;
+                else draft.generation_draft.tokens = synthesis.generation.tokens;
+            }
+        });
+        draw_pair("generation.gain", "generation.gain_hint", "generation.guidance", "generation.guidance_hint", [&] {
+            draw_float("##gain", synthesis.generation.gain,
+                       draft.generation_draft.gain, synthesis_limits::gain);
+        }, [&] {
+            int guidance = 1;
+            ImGui::InputInt("##guidance", &guidance, 0, 0, ImGuiInputTextFlags_ReadOnly);
+        });
         if (columns) ImGui::EndTable();
         if (ImGui::Button(ui.label("generation.reset"))) synthesis.generation = draft.generation_draft = GenerationDefaults{};
         ImGui::EndDisabled();
@@ -1377,9 +1389,37 @@ void Provider::draw_activity() {
         ImGui::PushID(id.c_str());
         const char* status = row.status == XSPEAK_OK ? ui.text("activity.completed") :
                              row.chunks && row.status != XSPEAK_CANCELLED ? ui.text("activity.interrupted") : ui.text(status_key(row.status));
+        const auto color = row.status == XSPEAK_OK ? status_green :
+                           row.status == XSPEAK_CANCELLED ? IM_COL32(179, 189, 202, 255) : status_red;
         if (ImGui::BeginChild("request", {}, card_flags)) {
-            const bool open = ImGui::TreeNodeEx("detail", ImGuiTreeNodeFlags_SpanAvailWidth,
-                "%s  ·  %s", row.name.c_str(), status);
+            bool open = false;
+            const auto indent = ImGui::GetTreeNodeToLabelSpacing();
+            const auto status_width = ImGui::CalcTextSize(status).x;
+            const auto status_column = std::min(status_width + 2.f, ImGui::GetContentRegionAvail().x * .45f);
+            if (ImGui::BeginTable("request-heading", 2, ImGuiTableFlags_NoPadOuterX)) {
+                ImGui::TableSetupColumn("##client", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("##status", ImGuiTableColumnFlags_WidthFixed, status_column);
+                ImGui::TableNextColumn();
+                const bool clipped = ImGui::CalcTextSize(row.name.c_str()).x + indent > ImGui::GetContentRegionAvail().x;
+                ImGui::PushStyleColor(ImGuiCol_HeaderHovered, {1.f, 1.f, 1.f, .06f});
+                ImGui::PushStyleColor(ImGuiCol_HeaderActive, {1.f, 1.f, 1.f, .11f});
+                open = ImGui::TreeNodeEx("detail", ImGuiTreeNodeFlags_SpanAllColumns | ImGuiTreeNodeFlags_NoTreePushOnOpen,
+                                         "%s", row.name.c_str());
+                ImGui::PopStyleColor(2);
+                if (clipped) wrapped_item_tooltip(row.name.c_str());
+                ImGui::TableNextColumn();
+                const auto offset = ImGui::GetContentRegionAvail().x - status_width;
+                ImGui::PushStyleColor(ImGuiCol_Text, color);
+                if (offset >= 0.f) {
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + offset);
+                    ImGui::TextUnformatted(status);
+                } else {
+                    ImGui::TextWrapped("%s", status);
+                }
+                ImGui::PopStyleColor();
+                ImGui::EndTable();
+            }
+            ImGui::Indent(indent);
             ImGui::TextDisabled("%s  ·  %s", stream ? ui.text("activity.stream") : ui.text("activity.complete"), row.time.c_str());
             if (open) {
                 const auto timing = [](const char* label, double value) {
@@ -1403,10 +1443,13 @@ void Provider::draw_activity() {
                         {{"count", std::to_string(row.chunks)}, {"seconds", seconds}});
                     ImGui::TextWrapped("%s", summary.c_str());
                 }
-                if (row.status != XSPEAK_OK)
+                if (row.status != XSPEAK_OK) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, color);
                     ImGui::TextWrapped("%s", row.detail.empty() ? ui.text(status_key(row.status)) : row.detail.c_str());
-                ImGui::TreePop();
+                    ImGui::PopStyleColor();
+                }
             }
+            ImGui::Unindent(indent);
         }
         ImGui::EndChild();
         ImGui::PopID();
