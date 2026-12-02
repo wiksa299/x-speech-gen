@@ -194,7 +194,12 @@ bool Process::Impl::spawn() {
     int input[2] = {-1, -1};
     int output[2] = {-1, -1};
     bool success = false;
-    if (pipe_cloexec(input) && pipe_cloexec(output)) {
+    bool input_ready = pipe_cloexec(input);
+#ifdef __APPLE__
+    // Darwin can raise SIGPIPE on the process when the helper closes this pipe.
+    if (input_ready) input_ready = fcntl(input[1], F_SETNOSIGPIPE, 1) == 0;
+#endif
+    if (input_ready && pipe_cloexec(output)) {
         posix_spawn_file_actions_t actions;
         if (posix_spawn_file_actions_init(&actions) == 0) {
             auto executable = path.string();
@@ -203,7 +208,7 @@ bool Process::Impl::spawn() {
                 posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO) == 0 &&
                 posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0) {
                 pid_t pid = -1;
-                #ifdef __APPLE__
+#ifdef __APPLE__
                 auto* environment = *_NSGetEnviron();
 #else
                 auto* environment = environ;
@@ -296,7 +301,7 @@ void Process::Impl::read_messages() {
 }
 
 void Process::Impl::write_messages() {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
     sigset_t signals;
     sigemptyset(&signals);
     sigaddset(&signals, SIGPIPE);
