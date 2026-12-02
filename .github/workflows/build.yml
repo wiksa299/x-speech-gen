@@ -42,7 +42,23 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: CTest
-        run: ctest --test-dir build -C Release --output-on-failure -E model-matrix
+        id: ctest
+        run: ctest --test-dir build -C Release --output-on-failure --output-junit "${{ github.workspace }}/build/ctest.xml" -E model-matrix
+      - name: Annotate failing tests
+        if: failure() && steps.ctest.outcome == 'failure'
+        shell: python
+        run: |
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          report = Path("build/ctest.xml")
+          if report.is_file():
+              for test in ElementTree.parse(report).iter("testcase"):
+                  if test.find("failure") is None:
+                      continue
+                  output = (test.findtext("system-out") or test.findtext("failure") or "Test failed").strip()
+                  message = output[-1800:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::error title=CTest · {test.attrib['name']}::{message}")
       - name: Stage binaries
         run: cmake --install build --config Release --prefix build/stage
       - name: Gather dependency notices
