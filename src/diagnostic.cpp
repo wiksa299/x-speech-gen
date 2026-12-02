@@ -1,6 +1,7 @@
 #include "locale.hpp"
 #include "player.hpp"
 #include "plugin.hpp"
+#include "ui_feedback.hpp"
 #include "window.hpp"
 
 #include <XPLMMenus.h>
@@ -19,7 +20,7 @@ int test_item = -1;
 std::filesystem::path locale_root, locale_preferences;
 std::uint64_t pending = 0, samples = 0;
 std::string text = "Runway {runway:09L}, heading {heading:270}. Contact {frequency:118.050}.";
-std::string message;
+xspeak::Feedback message;
 bool stream = true;
 int radio_profile = XSPEAK_DEFAULT_RADIO_PROFILE;
 
@@ -50,7 +51,7 @@ void draw() {
         request.radio_profile = std::uint32_t(radio_profile);
         const auto provider = service();
         if (provider != XPLM_NO_PLUGIN_ID) XPLMSendMessageToPlugin(provider, XSPEAK_MESSAGE_REQUEST, &request);
-        message = ui.text(status_key(request.status));
+        message = {ui.text(status_key(request.status)), xspeak::request_feedback_tone(request.status)};
         if (request.status == XSPEAK_OK) {
             pending = request.request_id;
             samples = 0;
@@ -60,10 +61,10 @@ void draw() {
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (ImGui::Button(ui.label("voice.stop"))) stop();
-    ImGui::TextWrapped("%s", ui.format("diagnostic.samples", {{"count", std::to_string(samples)}}).c_str());
-    ImGui::TextWrapped("%s", message.c_str());
+    xspeak::draw_feedback(ui.format("diagnostic.samples", {{"count", std::to_string(samples)}}).c_str());
+    message.draw();
     const auto error = player->error();
-    if (!error.empty()) ImGui::TextWrapped("%s", ui.text(error.c_str()));
+    if (!error.empty()) xspeak::draw_feedback(ui.text(error.c_str()), xspeak::FeedbackTone::Error);
 }
 void show(void*, void*) { window->show(ui.text("diagnostic.title")); }
 }
@@ -127,6 +128,7 @@ PLUGIN_API void XPluginReceiveMessage(XPLMPluginID sender, int kind, void* data)
     } else if (event.kind == XSPEAK_DONE) {
         pending = 0;
         player->finish(event.status == XSPEAK_OK);
-        message = event.detail ? event.detail : ui.text(status_key(event.status));
+        message = {event.detail ? event.detail : ui.text(status_key(event.status)),
+                   xspeak::request_feedback_tone(event.status)};
     }
 }

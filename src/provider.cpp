@@ -4,6 +4,7 @@
 #include "plugin.hpp"
 #include "speech_profile.hpp"
 #include "preference_writer.hpp"
+#include "ui_feedback.hpp"
 #include "window.hpp"
 
 #include <XPLMDataAccess.h>
@@ -48,9 +49,7 @@ constexpr ImVec4 disable_button{0.40f, 0.23f, 0.25f, 1.f};
 constexpr std::array cache_choices{0u, 16u, 32u, 64u, 256u};
 constexpr std::uint64_t bytes_per_mib = 1024 * 1024;
 constexpr ImU32 status_green = IM_COL32(135, 211, 164, 255);
-constexpr ImU32 status_amber = IM_COL32(230, 187, 130, 255);
 constexpr ImU32 status_gray = IM_COL32(137, 147, 159, 255);
-constexpr ImU32 status_red = IM_COL32(234, 146, 147, 255);
 
 struct SpokenLanguage {
     const char* code;
@@ -122,6 +121,10 @@ const char* engine_failure_key(EngineFailure failure) {
     case EngineFailure::None: return nullptr;
     }
     return nullptr;
+}
+
+FeedbackTone engine_failure_tone(EngineFailure failure) {
+    return failure == EngineFailure::Internal ? FeedbackTone::Error : FeedbackTone::Warning;
 }
 
 struct EnginePreferences {
@@ -280,7 +283,7 @@ void wrapped_item_tooltip(const char* text) {
     if (!ImGui::BeginItemTooltip()) return;
     const float width = std::max(1.f, std::min(360.f, ImGui::GetIO().DisplaySize.x - 40.f));
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
-    ImGui::TextUnformatted(text);
+    draw_feedback(text);
     ImGui::PopTextWrapPos();
     ImGui::EndTooltip();
 }
@@ -466,8 +469,8 @@ private:
     PreferenceWriter::Revision language_write = 0;
     SynthesisPreferences synthesis;
     SettingsDraft draft;
-    std::string search, prepared, info, voice_info;
-    std::string folder_draft, folder_feedback, invalid_setting;
+    std::string search, prepared, folder_draft, invalid_setting;
+    Feedback info, voice_info, folder_feedback;
     std::string text = "Maintain {speed:300} knots. Contact tower on {frequency:118.050}.";
     bool profile_loaded = false, accepting = false;
     Json catalog_cache;
@@ -698,11 +701,11 @@ void Provider::poll() {
     load_profile();
 #ifdef _WIN32
     if (auto selection = folder_picker->take()) {
-        folder_feedback = std::move(selection->error);
+        folder_feedback = {std::move(selection->error), FeedbackTone::Error};
         if (!selection->path.empty()) {
             folder_draft = std::move(selection->path);
             window->include_glyphs(folder_draft);
-            if (folder_draft != service->models_folder().path) folder_feedback = ui.text("folder.selected");
+            if (folder_draft != service->models_folder().path) folder_feedback = {ui.text("folder.selected")};
         }
     }
 #endif
@@ -723,20 +726,22 @@ void Provider::poll() {
         if (event.client == local_client) {
             if (event.id != local_request) continue;
             auto& feedback = local_action == LocalAction::Voice ? voice_info : info;
+            const bool preview_finished = event.kind == preview_event ||
+                (event.kind == XSPEAK_DONE && local_action == LocalAction::Pronunciation);
+            const bool cancelled_preview = preview_finished && cancelling_preview && event.status == XSPEAK_CANCELLED;
+            if (event.kind != XSPEAK_AUDIO && event.status != XSPEAK_OK && !cancelled_preview)
+                feedback = {event.detail.empty() ? ui.text(status_key(event.status)) : event.detail,
+                            request_feedback_tone(event.status)};
             if (event.kind == XSPEAK_AUDIO) player->append(event.samples.data(), event.samples.size());
-            else if (event.kind == preview_event || (event.kind == XSPEAK_DONE && local_action == LocalAction::Pronunciation)) {
+            else if (preview_finished) {
                 if (!cancelling_preview && event.status == XSPEAK_OK) prepared = event.detail;
-                else if (event.status != XSPEAK_OK && !(cancelling_preview && event.status == XSPEAK_CANCELLED))
-                    feedback = event.detail.empty() ? ui.text(status_key(event.status)) : event.detail;
                 local_request = 0;
                 cancelling_preview = false;
             } else if (event.kind == prepared_event) {
                 if (event.status == XSPEAK_OK && local_action != LocalAction::Voice) prepared = event.detail;
-                if (event.status != XSPEAK_OK) feedback = event.detail.empty() ? ui.text(status_key(event.status)) : event.detail;
             } else {
                 player->finish(event.status == XSPEAK_OK);
                 local_request = 0;
-                if (event.status != XSPEAK_OK) feedback = event.detail.empty() ? ui.text(status_key(event.status)) : event.detail;
             }
             if ((event.kind == prepared_event || event.kind == preview_event) && event.status == XSPEAK_OK)
                 window->include_glyphs(prepared);
@@ -781,7 +786,7 @@ void Provider::start_local(LocalAction action) {
         local_action = action;
         if (!prepare_only) player->begin();
     } else {
-        feedback = ui.text(status_key(status));
+        feedback = {ui.text(status_key(status)), request_feedback_tone(status)};
     }
 }
 
@@ -803,10 +808,10 @@ void Provider::draw_listen(LocalAction action, bool ready) {
     }
     ImGui::EndDisabled();
     const auto& feedback = action == LocalAction::Voice ? voice_info : info;
-    if (!feedback.empty()) ImGui::TextWrapped("%s", feedback.c_str());
+    feedback.draw();
     if (local_action == action) {
         const auto audio_error = player->error();
-        if (!audio_error.empty()) ImGui::TextWrapped("%s", ui.text(audio_error.c_str()));
+        if (!audio_error.empty()) draw_feedback(ui.text(audio_error.c_str()), FeedbackTone::Error);
     }
 }
 
@@ -816,8 +821,9 @@ void Provider::draw_models_folder(bool ready) {
         window->section_heading(ui.text("folder.title"), true);
         const auto change = [&](ModelsAction action) {
             const auto status = service->configure_models(action, action == ModelsAction::Apply ? folder_draft : "");
-            folder_feedback = status == XSPEAK_OK ? "" :
-                status == XSPEAK_BUSY ? ui.text("folder.wait") : ui.text(status_key(status));
+            if (status == XSPEAK_OK) folder_feedback.clear();
+            else folder_feedback = {ui.text(status == XSPEAK_BUSY ? "folder.wait" : status_key(status)),
+                                    request_feedback_tone(status)};
         };
         const bool controls_disabled = !ready || service->busy();
         ImGui::BeginDisabled(controls_disabled);
@@ -826,7 +832,7 @@ void Provider::draw_models_folder(bool ready) {
         ImGui::EndDisabled();
         if (!folder.path.empty() && folder_draft != folder.path) {
             const auto active = ui.format("folder.active", {{"path", folder.path}});
-            ImGui::TextWrapped("%s", active.c_str());
+            draw_feedback(active.c_str());
         }
         ImGui::BeginDisabled(controls_disabled);
         ImGui::BeginDisabled(folder_draft.empty() || folder_draft == folder.path);
@@ -845,13 +851,13 @@ void Provider::draw_models_folder(bool ready) {
         if (next_action_button(ui.label("folder.rescan"))) change(ModelsAction::Rescan);
         if (next_action_button(ui.label("folder.reset"))) change(ModelsAction::Default);
         ImGui::EndDisabled();
-        if (folder.pending) ImGui::TextDisabled("%s", ui.text("folder.pending"));
-        else if (!folder_feedback.empty()) ImGui::TextWrapped("%s", folder_feedback.c_str());
-        else if (!folder.error.empty()) ImGui::TextWrapped("%s", folder.error.c_str());
+        if (folder.pending) draw_feedback(ui.text("folder.pending"));
+        else if (!folder_feedback.text.empty()) folder_feedback.draw();
+        else if (!folder.error.empty()) draw_feedback(folder.error.c_str(), FeedbackTone::Error);
         else if (ready && catalog_cache.is_object()) {
             const auto& models = catalog_cache.at("models");
             if (std::none_of(models.begin(), models.end(), [](const Json& entry) { return entry.value("available", false); }))
-                ImGui::TextWrapped("%s", ui.text("folder.empty"));
+                draw_feedback(ui.text("folder.empty"), FeedbackTone::Warning);
         }
     }
     ImGui::EndChild();
@@ -870,7 +876,7 @@ void Provider::draw_engine_settings() {
         if (engine.ready && !engine.sleeping) status += " · Phonon";
         status_heading(*window, ui.text("diagnostic.engine"), status.c_str(), color);
         if (const auto* detail = engine_failure_key(engine.failure))
-            ImGui::TextWrapped("%s", ui.text(detail));
+            draw_feedback(ui.text(detail), engine_failure_tone(engine.failure));
         const bool idle = !local_request && !player->playing() && owners.empty();
         ImGui::BeginDisabled(!idle || !engine.can_change_mode);
         const auto power_color = enabled ? disable_button : enable_button;
@@ -946,9 +952,7 @@ void Provider::draw_engine_settings() {
             ImGui::EndCombo();
         }
         if (engine.ready && !engine.sleeping && service->settings_pending()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, status_amber);
-            ImGui::TextWrapped("%s", ui.text("engine.restart_hint"));
-            ImGui::PopStyleColor();
+            draw_feedback(ui.text("engine.restart_hint"), FeedbackTone::Warning);
         }
         ImGui::EndDisabled();
         ImGui::BeginDisabled(!enabled || suspended || engine.restarting);
@@ -998,12 +1002,10 @@ void Provider::draw_engine_settings() {
         edited |= timeouts_changed;
         ImGui::EndDisabled();
         const auto memory = engine_memory_text(engine.resident_bytes);
-        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextWrapped("%s", ui.text("engine.memory"));
-        ImGui::PopStyleColor();
+        draw_feedback(ui.text("engine.memory"));
         same_line_if_fits(ImGui::CalcTextSize(memory.c_str()).x);
         ImGui::TextUnformatted(memory.c_str());
-        if (engine_preferences_failed) ImGui::TextWrapped("%s", ui.text("error.preferences"));
+        if (engine_preferences_failed) draw_feedback(ui.text("error.preferences"), FeedbackTone::Error);
     }
     ImGui::EndChild();
     if (edited) apply_engine_preferences(updated);
@@ -1100,7 +1102,7 @@ bool Provider::draw_model_settings(bool ready) {
             }
             ImGui::PopStyleColor();
             ImGui::EndDisabled();
-            if (selected == models.end()) ImGui::TextWrapped("%s", ui.text("models.format_unavailable"));
+            if (selected == models.end()) draw_feedback(ui.text("models.format_unavailable"), FeedbackTone::Warning);
         }
 
         const auto load_labels = std::array{ui.text("models.first_use"), ui.text("models.activation")};
@@ -1167,7 +1169,7 @@ bool Provider::draw_model_settings(bool ready) {
             if (ImGui::IsItemDeactivatedAfterEdit()) synthesis.secondary_idle_minutes = draft.secondary_idle_draft;
         }
         ImGui::EndDisabled();
-        if (!status.error.empty()) ImGui::TextWrapped("%s", status.error.c_str());
+        draw_feedback(status.error.c_str(), FeedbackTone::Error);
     }
     ImGui::EndChild();
     return model_selected;
@@ -1176,7 +1178,7 @@ bool Provider::draw_model_settings(bool ready) {
 void Provider::draw_generation_settings(bool ready) {
     if (ImGui::BeginChild("generation-settings", {}, card_flags)) {
         window->section_heading(ui.text("generation.title"));
-        ImGui::TextWrapped("%s", ui.text("generation.defaults_hint"));
+        draw_feedback(ui.text("generation.defaults_hint"));
         ImGui::BeginDisabled(!ready);
         const bool columns = begin_paired_fields("generation-options", paired_engine_fields_min_width);
         const auto draw_pair = [&](const char* left, const char* left_hint, const char* right, const char* right_hint,
@@ -1321,7 +1323,7 @@ void Provider::draw_settings(bool ready) {
         if (paired) end_paired_fields();
         ImGui::EndDisabled();
         draw_listen(LocalAction::Voice, ready);
-        ImGui::TextWrapped("%s", ui.text("voice.default_help"));
+        draw_feedback(ui.text("voice.default_help"));
     }
     ImGui::EndChild();
 
@@ -1336,12 +1338,12 @@ void Provider::draw_settings(bool ready) {
         if (ImGui::RadioButton(faa_label, synthesis.faa)) synthesis.faa = true;
         pop_compact_control_style();
         ImGui::EndDisabled();
-        ImGui::TextWrapped("%s", ui.text("radio.hint"));
+        draw_feedback(ui.text("radio.hint"));
         const auto error = service->preferences_error();
-        if (!error.empty()) ImGui::TextWrapped("%s", error.c_str());
+        draw_feedback(error.c_str(), FeedbackTone::Error);
         if (!invalid_setting.empty()) {
             const auto warning = ui.format("error.profile_setting", {{"setting", invalid_setting}});
-            ImGui::TextWrapped("%s", warning.c_str());
+            draw_feedback(warning.c_str(), FeedbackTone::Warning);
         }
     }
     ImGui::EndChild();
@@ -1352,7 +1354,7 @@ void Provider::draw_settings(bool ready) {
         int selection = requested_language;
         if (ImGui::Combo("##interface.language", &selection, choices, IM_ARRAYSIZE(choices)))
             request_interface_language(selection);
-        if (language_save_failed) ImGui::TextWrapped("%s", ui.text("error.preferences"));
+        if (language_save_failed) draw_feedback(ui.text("error.preferences"), FeedbackTone::Error);
     }
     ImGui::EndChild();
     apply_synthesis_preferences(previous, speech_selected);
@@ -1379,8 +1381,8 @@ void Provider::draw_test(bool ready) {
         if (preparing) {
             const auto* state = cancelling_preview ? "test.cancelling" :
                 service->request_queued(local_client, local_request) ? "test.waiting" : "test.preparing";
-            ImGui::TextDisabled("%s", ui.text(state));
-        } else if (prepared.empty()) ImGui::TextDisabled("%s", ui.text("test.hint"));
+            draw_feedback(ui.text(state));
+        } else if (prepared.empty()) draw_feedback(ui.text("test.hint"));
         else ImGui::TextWrapped("%s", prepared.c_str());
         if (preparing) {
             ImGui::BeginDisabled(cancelling_preview);
@@ -1425,7 +1427,7 @@ void Provider::draw_activity() {
     ImGui::SetNextWindowSizeConstraints({std::min(240.f, room), 0.f}, {std::min(360.f, room), 300.f});
     if (ImGui::BeginPopup("client-list-popup")) {
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(1.f, std::min(328.f, room - 24.f)));
-        ImGui::TextDisabled("%s", ui.text(count ? "activity.clients_help" : "activity.clients_empty"));
+        draw_feedback(ui.text(count ? "activity.clients_help" : "activity.clients_empty"));
         for (const auto& client : clients) {
             if (!enabled(client)) continue;
             const auto& [id, name] = client;
@@ -1501,7 +1503,7 @@ void Provider::draw_activity() {
                     std::snprintf(seconds, sizeof(seconds), "%.2f", double(row.samples) / XSPEAK_SAMPLE_RATE);
                     const auto summary = ui.format(stream ? "activity.blocks" : "activity.buffer",
                         {{"count", std::to_string(row.chunks)}, {"seconds", seconds}});
-                    ImGui::TextWrapped("%s", summary.c_str());
+                    draw_feedback(summary.c_str());
                 }
                 if (row.status != XSPEAK_OK) {
                     ImGui::PushStyleColor(ImGuiCol_Text, color);
@@ -1516,8 +1518,7 @@ void Provider::draw_activity() {
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() - style.ItemSpacing.y + 8.f);
         ImGui::PopID();
     }
-    if (activity.empty()) ImGui::TextDisabled("%s", ui.text("activity.empty"));
-    else ImGui::TextWrapped("%s", ui.text("activity.hint"));
+    draw_feedback(ui.text(activity.empty() ? "activity.empty" : "activity.hint"));
 }
 
 void Provider::draw_diagnostic() {
@@ -1538,11 +1539,17 @@ void Provider::draw_diagnostic() {
         if (!engine_version.empty()) engine_version += " · ";
         engine_version += "xspeak-engine " + engine.version;
     }
-    const std::pair<const char*, std::string> fields[] = {
+    struct Field {
+        const char* label;
+        std::string value;
+        std::optional<FeedbackTone> tone = std::nullopt;
+    };
+    const Field fields[] = {
         {"X-Speech Speak", XSPEAK_VERSION},
         {"X-Plane / SDK", std::to_string(xplane_version) + " / " + std::to_string(sdk_version)},
         {"ABI", std::to_string(XSPEAK_ABI_VERSION)},
-        {ui.text("diagnostic.engine"), engine_label},
+        {ui.text("diagnostic.engine"), engine_label, engine.failure == EngineFailure::None ?
+            std::nullopt : std::optional{engine_failure_tone(engine.failure)}},
         {ui.text("diagnostic.engine_version"), engine_version.empty() ? "—" : engine_version},
         {ui.text("engine.threads"), engine.threads ? std::to_string(engine.threads) : "—"},
         {ui.text("engine.synthesis_limit_effective"), engine.ready && !engine.sleeping ?
@@ -1551,9 +1558,11 @@ void Provider::draw_diagnostic() {
         {ui.text("engine.memory"), engine_memory_text(engine.resident_bytes)},
         {ui.text("models.primary"), loaded_model},
         {ui.text("diagnostic.model_state"), ui.text(model_state_key(model_status.state))},
-        {ui.text("models.secondary"), secondary_label},
+        {ui.text("models.secondary"), secondary_label, secondary.state == ModelState::Unloaded ?
+            std::optional{FeedbackTone::Neutral} : std::nullopt},
         {ui.text("diagnostic.audio"), ui.format("diagnostic.audio_format", {{"rate", std::to_string(XSPEAK_SAMPLE_RATE)}})},
-        {ui.text("diagnostic.settings_storage"), storage_failed ? ui.text("error.preferences") : "OK"}
+        {ui.text("diagnostic.settings_storage"), storage_failed ? ui.text("error.preferences") : "OK",
+            storage_failed ? FeedbackTone::Error : FeedbackTone::Neutral}
     };
     const auto incidents = service->recent_incidents();
     const auto incident_lines = [&](const Incident& incident) {
@@ -1573,7 +1582,7 @@ void Provider::draw_diagnostic() {
     ImGui::BeginDisabled(clipboard_copy.valid());
     if (ImGui::Button(ui.label("diagnostic.copy"))) {
         std::string report;
-        for (const auto& [label, value] : fields) report += std::string(label) + ": " + value + "\n";
+        for (const auto& field : fields) report += std::string(field.label) + ": " + field.value + "\n";
         if (!incidents.empty()) {
             report += std::string("\n") + ui.text("diagnostic.incidents") + "\n";
             for (const auto& incident : incidents) {
@@ -1587,21 +1596,22 @@ void Provider::draw_diagnostic() {
         } catch (const std::exception&) { clipboard_result = false; }
     }
     ImGui::EndDisabled();
-    if (clipboard_result)
-        ImGui::TextWrapped("%s", ui.text(*clipboard_result ? "diagnostic.copied" : "diagnostic.copy_failed"));
+    if (clipboard_result) {
+        draw_feedback(ui.text(*clipboard_result ? "diagnostic.copied" : "diagnostic.copy_failed"),
+                      *clipboard_result ? FeedbackTone::Neutral : FeedbackTone::Error);
+    }
     if (ImGui::BeginChild("diagnostic-state", {}, card_flags)) {
         window->section_heading(ui.text("diagnostic.state"));
         const auto label_width = std::min(174.f, ImGui::GetContentRegionAvail().x * 0.44f);
         if (ImGui::BeginTable("diagnostic-fields", 2, ImGuiTableFlags_NoPadOuterX)) {
             ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, label_width);
             ImGui::TableSetupColumn("##value", ImGuiTableColumnFlags_WidthStretch);
-            for (const auto& [label, value] : fields) {
+            for (const auto& [label, value, tone] : fields) {
                 ImGui::TableNextColumn();
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                ImGui::TextWrapped("%s", label);
-                ImGui::PopStyleColor();
+                draw_feedback(label);
                 ImGui::TableNextColumn();
-                ImGui::TextWrapped("%s", value.c_str());
+                if (tone) draw_feedback(value.c_str(), *tone);
+                else ImGui::TextWrapped("%s", value.c_str());
             }
             ImGui::EndTable();
         }
@@ -1610,11 +1620,11 @@ void Provider::draw_diagnostic() {
 
     if (ImGui::BeginChild("diagnostic-incidents", {}, card_flags)) {
         window->section_heading(ui.text("diagnostic.incidents"));
-        if (incidents.empty()) ImGui::TextDisabled("%s", ui.text("diagnostic.no_incidents"));
+        if (incidents.empty()) draw_feedback(ui.text("diagnostic.no_incidents"));
         for (const auto& incident : incidents) {
             const auto [heading, description] = incident_lines(incident);
-            ImGui::TextDisabled("%s", heading.c_str());
-            ImGui::TextWrapped("%s", description);
+            draw_feedback(heading.c_str());
+            draw_feedback(description, FeedbackTone::Error);
         }
     }
     ImGui::EndChild();

@@ -2,6 +2,7 @@
 #include "window.hpp"
 #include "clipboard.hpp"
 #include "locale.hpp"
+#include "ui_feedback.hpp"
 
 #include <XPLMPanelGraphics.h>
 #include <XPLMProcessing.h>
@@ -397,7 +398,7 @@ void Window::draw_clipboard_notice() {
         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoInputs;
     if (ImGui::Begin("##clipboard-notice", nullptr, flags)) {
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::clamp(size.x - 56.f, 1.f, 360.f));
-        ImGui::TextUnformatted(locale_->text(clipboard_notice_));
+        draw_feedback(locale_->text(clipboard_notice_), FeedbackTone::Error);
         ImGui::PopTextWrapPos();
     }
     ImGui::End();
