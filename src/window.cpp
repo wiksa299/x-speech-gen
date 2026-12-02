@@ -96,7 +96,7 @@ Window::Window(std::function<void()> draw, int width, int height, const std::fil
             if (fs::is_regular_file(roboto, error)) base_font_ = roboto;
         }
         auto& style = ImGui::GetStyle();
-        style.WindowPadding = {16, 14};
+        style.WindowPadding = {16, 16};
         style.FramePadding = {9, 5};
         style.ItemSpacing = {9, 8};
         style.CellPadding = {10, 6};

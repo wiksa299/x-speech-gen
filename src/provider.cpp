@@ -42,6 +42,9 @@ constexpr int local_client = -100;
 using Clock = std::chrono::steady_clock;
 constexpr auto memory_sample_interval = std::chrono::seconds(2);
 constexpr auto card_flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY;
+constexpr float paired_model_fields_min_width = 470.f;
+constexpr float compact_control_size = 16.f;
+constexpr float control_label_gap = 8.f;
 constexpr ImVec4 primary_button{0.16f, 0.36f, 0.57f, 1.f};
 constexpr ImVec4 enable_button{0.18f, 0.34f, 0.27f, 1.f};
 constexpr ImVec4 disable_button{0.40f, 0.23f, 0.25f, 1.f};
@@ -1005,7 +1008,12 @@ void Provider::draw_engine_settings() {
         }
         edited |= timeouts_changed;
         ImGui::EndDisabled();
-        ImGui::TextWrapped("%s · %s", ui.text("engine.memory"), engine_memory_text(engine.resident_bytes).c_str());
+        const auto memory = engine_memory_text(engine.resident_bytes);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s", ui.text("engine.memory"));
+        ImGui::PopStyleColor();
+        same_line_if_fits(ImGui::CalcTextSize(memory.c_str()).x);
+        ImGui::TextUnformatted(memory.c_str());
         if (engine_preferences_failed) ImGui::TextWrapped("%s", ui.text("error.preferences"));
     }
     ImGui::EndChild();
@@ -1041,7 +1049,7 @@ void Provider::draw_model_settings(bool ready) {
             status_line(secondary_label.c_str(), secondary_loaded ? status_green : status_amber);
         }
         ImGui::BeginDisabled(!ready || local_request || player->playing());
-        const bool columns = room >= 430.f &&
+        const bool columns = room >= paired_model_fields_min_width &&
             ImGui::BeginTable("model-selection", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame);
         const auto& format = draft.pending_weight_format.empty() ? synthesis.weight_format : draft.pending_weight_format;
         if (columns) {
@@ -1106,7 +1114,7 @@ void Provider::draw_model_settings(bool ready) {
         const auto unload_labels = std::array{ui.text("models.after_use"), ui.text("models.deactivation"),
                                              ui.text("models.inactivity")};
         const float gap = ImGui::GetStyle().ItemSpacing.x;
-        const bool two_columns = room >= 430.0f;
+        const bool two_columns = room >= paired_model_fields_min_width;
         const float column = (room - gap) / 2;
         const float right = ImGui::GetCursorPosX() + column + gap;
         ImGui::TextUnformatted(ui.text("models.load"));
@@ -1130,8 +1138,14 @@ void Provider::draw_model_settings(bool ready) {
             if (ImGui::IsItemDeactivatedAfterEdit()) synthesis.idle_minutes = draft.idle_minutes_draft;
         }
         ImGui::BeginDisabled(service->busy() || !owners.empty());
+        const auto font_size = ImGui::GetFontSize();
+        const auto checkbox_height = std::max(compact_control_size, font_size);
+        const auto& style = ImGui::GetStyle();
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {style.FramePadding.x, (checkbox_height - font_size) * 0.5f});
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, {control_label_gap, style.ItemInnerSpacing.y});
         ImGui::Checkbox(ui.label("models.allow_secondary"), &synthesis.allow_secondary);
-        const auto label_left = ImGui::GetItemRectMin().x + ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x;
+        ImGui::PopStyleVar(2);
+        const auto label_left = ImGui::GetItemRectMin().x + checkbox_height + control_label_gap;
         if (ImGui::GetMousePos().x >= label_left)
             wrapped_item_tooltip(ui.text("models.secondary_hint"));
         ImGui::EndDisabled();
@@ -1229,18 +1243,36 @@ void Provider::draw_settings(bool ready) {
     if (ImGui::BeginChild("voice-settings", {}, card_flags)) {
         window->section_heading(ui.text("voice.title"));
         ImGui::BeginDisabled(!ready || local_request || player->playing());
-        if (catalog_cache.is_object()) {
-            ImGui::BeginDisabled(synthesis.model != "phonon-40m-multilingual");
-            if (ImGui::BeginCombo(ui.label("voice.language"), ui.text(selected_language().name))) {
-                for (const auto& item : languages) {
-                    if (ImGui::Selectable(ui.label(item.name), synthesis.language == item.code) && synthesis.language != item.code) {
-                        synthesis.language = item.code;
-                        synthesis.voice = "default";
-                    }
+        const bool paired = ImGui::GetContentRegionAvail().x >= paired_model_fields_min_width &&
+            ImGui::BeginTable("voice-selection", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame);
+        const bool catalog_available = catalog_cache.is_object();
+        const bool language_available = catalog_available && synthesis.model == "phonon-40m-multilingual";
+        if (paired) ImGui::TableNextColumn();
+        ImGui::BeginDisabled(!language_available);
+        ImGui::TextWrapped("%s", ui.text("voice.language"));
+        ImGui::EndDisabled();
+        if (paired) {
+            ImGui::TableNextColumn();
+            ImGui::TextWrapped("%s", ui.text("voice.selection"));
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+        }
+        ImGui::BeginDisabled(!language_available);
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##voice-language", catalog_available ? ui.text(selected_language().name) : "—")) {
+            for (const auto& item : languages) {
+                if (ImGui::Selectable(ui.label(item.name), synthesis.language == item.code) && synthesis.language != item.code) {
+                    synthesis.language = item.code;
+                    synthesis.voice = "default";
                 }
-                ImGui::EndCombo();
             }
-            ImGui::EndDisabled();
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        if (paired) ImGui::TableNextColumn();
+        else ImGui::TextWrapped("%s", ui.text("voice.selection"));
+        ImGui::SetNextItemWidth(-1);
+        if (catalog_available) {
             const auto& voices = catalog_cache.at("voices");
             const auto selected = synthesis.voice == "default" ? voices.end() :
                 std::find_if(voices.begin(), voices.end(), [&](const auto& entry) {
@@ -1248,7 +1280,7 @@ void Provider::draw_settings(bool ready) {
                 });
             const std::string current_voice_name = selected == voices.end() ?
                 ui.text("voice.default") : selected->value("name", "");
-            if (ImGui::BeginCombo(ui.label("voice.selection"), current_voice_name.c_str())) {
+            if (ImGui::BeginCombo("##default-voice", current_voice_name.c_str())) {
                 window->edit_text("##voice-search", search, 0, ui.text("voice.search"));
                 if (ImGui::Selectable(ui.label("voice.default"), synthesis.voice == "default")) synthesis.voice = "default";
                 auto folded = [](std::string value) {
@@ -1267,9 +1299,11 @@ void Provider::draw_settings(bool ready) {
                 ImGui::EndCombo();
             }
         } else {
-            if (ImGui::BeginCombo(ui.label("voice.language"), "—")) ImGui::EndCombo();
-            if (ImGui::BeginCombo(ui.label("voice.selection"), "—")) ImGui::EndCombo();
+            ImGui::BeginDisabled();
+            if (ImGui::BeginCombo("##default-voice", "—")) ImGui::EndCombo();
+            ImGui::EndDisabled();
         }
+        if (paired) ImGui::EndTable();
         ImGui::EndDisabled();
         draw_listen(LocalAction::Voice, ready);
         ImGui::TextWrapped("%s", ui.text("voice.default_help"));
@@ -1280,9 +1314,16 @@ void Provider::draw_settings(bool ready) {
     if (ImGui::BeginChild("radio-settings", {}, card_flags)) {
         window->section_heading(ui.text("radio.default"));
         ImGui::BeginDisabled(!ready || local_request);
+        const auto font_size = ImGui::GetFontSize();
+        const auto radio_size = std::max(compact_control_size, font_size);
+        const auto& style = ImGui::GetStyle();
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {style.FramePadding.x, (radio_size - font_size) * 0.5f});
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, {control_label_gap, style.ItemInnerSpacing.y});
         if (ImGui::RadioButton(ui.label("radio.sera"), !synthesis.faa)) synthesis.faa = false;
-        ImGui::SameLine();
-        if (ImGui::RadioButton(ui.label("radio.faa"), synthesis.faa)) synthesis.faa = true;
+        const auto* faa_label = ui.label("radio.faa");
+        same_line_if_fits(radio_size + control_label_gap + ImGui::CalcTextSize(faa_label, nullptr, true).x);
+        if (ImGui::RadioButton(faa_label, synthesis.faa)) synthesis.faa = true;
+        ImGui::PopStyleVar(2);
         ImGui::EndDisabled();
         ImGui::TextWrapped("%s", ui.text("radio.hint"));
         const auto error = service->preferences_error();
@@ -1567,7 +1608,7 @@ void Provider::draw() {
     }
     load_profile();
     const bool ready = profile_loaded && service->ready();
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12, 12});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12, 14});
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {10, 6});
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.f);
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 6.f);
