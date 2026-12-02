@@ -1131,27 +1131,41 @@ bool Provider::draw_model_settings(bool ready) {
             ImGui::SliderInt("##model-idle-minutes", &draft.idle_minutes_draft, 1, 60);
             if (ImGui::IsItemDeactivatedAfterEdit()) synthesis.idle_minutes = draft.idle_minutes_draft;
         }
+        const bool secondary_columns = begin_paired_fields("secondary-model-policies", paired_model_fields_min_width);
+        if (secondary_columns) ImGui::TableNextColumn();
+        settings_label("models.allow_secondary", "models.secondary_hint");
+        if (secondary_columns) {
+            ImGui::TableNextColumn();
+            ImGui::BeginDisabled(!synthesis.allow_secondary);
+            settings_label("models.secondary_unload");
+            ImGui::EndDisabled();
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+        }
         ImGui::BeginDisabled(service->busy() || !owners.empty());
-        const auto checkbox_height = push_compact_control_style();
-        ImGui::Checkbox(ui.label("models.allow_secondary"), &synthesis.allow_secondary);
-        pop_compact_control_style();
-        const auto label_left = ImGui::GetItemRectMin().x + checkbox_height + compact_control_label_gap;
-        if (ImGui::GetMousePos().x >= label_left)
-            wrapped_item_tooltip(ui.text("models.secondary_hint"));
+        const auto permissions = std::array{ui.text("models.secondary_blocked"), ui.text("models.secondary_allowed")};
+        int permission = synthesis.allow_secondary ? 1 : 0;
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::Combo("##secondary-permission", &permission, permissions.data(), int(permissions.size())))
+            synthesis.allow_secondary = permission == 1;
         ImGui::EndDisabled();
+
+        if (secondary_columns) ImGui::TableNextColumn();
         ImGui::BeginDisabled(!synthesis.allow_secondary);
+        if (!secondary_columns) settings_label("models.secondary_unload");
         int secondary = static_cast<int>(synthesis.secondary_unload);
-        settings_label("models.secondary_unload");
         ImGui::SetNextItemWidth(-1);
         if (ImGui::Combo("##secondary-unload", &secondary, unload_labels.data(), int(unload_labels.size())))
             synthesis.secondary_unload = static_cast<UnloadPolicy>(secondary);
+        ImGui::EndDisabled();
+        if (secondary_columns) end_paired_fields();
+
         if (synthesis.allow_secondary && synthesis.secondary_unload == UnloadPolicy::Inactivity) {
             settings_label("models.secondary_idle_minutes");
             ImGui::SetNextItemWidth(-1);
             ImGui::SliderInt("##secondary-idle-minutes", &draft.secondary_idle_draft, 1, 60);
             if (ImGui::IsItemDeactivatedAfterEdit()) synthesis.secondary_idle_minutes = draft.secondary_idle_draft;
         }
-        ImGui::EndDisabled();
         ImGui::EndDisabled();
         if (!status.error.empty()) ImGui::TextWrapped("%s", status.error.c_str());
     }
@@ -1395,11 +1409,18 @@ void Provider::draw_activity() {
     const auto count = std::count_if(clients.begin(), clients.end(), enabled);
     const auto client_label = ui.format("activity.clients", {{"count", std::to_string(count)}}) + "###client-list";
     const auto& style = ImGui::GetStyle();
-    const auto width = ImGui::CalcTextSize(client_label.c_str(), nullptr, true).x + 2 * style.FramePadding.x;
+    const float arrow_width = ImGui::GetFontSize();
+    const float width = ImGui::CalcTextSize(client_label.c_str(), nullptr, true).x +
+        2 * style.FramePadding.x + 8.f + arrow_width;
     if (ImGui::GetItemRectSize().x + width + style.ItemSpacing.x <= room)
         ImGui::SameLine(right - width);
-    if (ImGui::Button(client_label.c_str())) ImGui::OpenPopup("client-list-popup");
+    else if (width <= room)
+        ImGui::SetCursorPosX(right - width);
+    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, {0.f, .5f});
+    if (ImGui::Button(client_label.c_str(), {width, 0.f})) ImGui::OpenPopup("client-list-popup");
+    ImGui::PopStyleVar();
     const auto corner = ImGui::GetItemRectMax();
+    draw_disclosure_triangle(ImGui::IsPopupOpen("client-list-popup"));
     ImGui::SetNextWindowPos({corner.x, corner.y + 6.f}, ImGuiCond_Appearing, {1.f, 0.f});
     ImGui::SetNextWindowSizeConstraints({std::min(240.f, room), 0.f}, {std::min(360.f, room), 300.f});
     if (ImGui::BeginPopup("client-list-popup")) {
@@ -1621,25 +1642,25 @@ void Provider::draw() {
     ImGui::PushStyleColor(ImGuiCol_TabSelected, {0.21f, 0.32f, 0.48f, 1.f});
     if (ImGui::BeginTabBar("settings-tabs", ImGuiTabBarFlags_DrawSelectedOverline)) {
         if (ImGui::BeginTabItem(ui.label("menu.settings"))) {
-            if (ImGui::BeginChild("settings-scroll", {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground))
+            if (begin_scroll_page("settings-scroll"))
                 draw_settings(ready);
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(ui.label("tab.test"))) {
-            if (ImGui::BeginChild("test-scroll", {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground))
+            if (begin_scroll_page("test-scroll"))
                 draw_test(ready);
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(ui.label("tab.activity"))) {
-            if (ImGui::BeginChild("activity-scroll", {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground))
+            if (begin_scroll_page("activity-scroll"))
                 draw_activity();
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(ui.label("tab.diagnostic"))) {
-            if (ImGui::BeginChild("diagnostic-scroll", {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground))
+            if (begin_scroll_page("diagnostic-scroll"))
                 draw_diagnostic();
             ImGui::EndChild();
             ImGui::EndTabItem();

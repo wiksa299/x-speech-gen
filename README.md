@@ -2,7 +2,7 @@
 
 X-Speech Speak is a local text-to-speech provider for X-Plane 12.4.4 and later. Other plugins can use it for announcements, copilot replies, and spoken checklists. Gradium Phonon runs on the CPU. Complete packages include the models and voices for offline use.
 
-Version **0.1.0-beta.11** targets testing in X-Plane on Windows x64 (x86-64-v3). It preserves the saved speech selection when a models folder is temporarily unavailable and synchronizes the helpers after catalog changes. It also checks model files and voice availability earlier, rejects malformed aviation tags, and cancels pending clipboard operations when the plugin closes. The ABI is v1. The complete beta package includes all three Q8 Phonon models and their voice catalog. In-simulator validation is pending. The planned platforms for the stable release are Windows and Linux with an x86-64-v3 CPU, and macOS 15 or later on Apple Silicon and Intel.
+Version **0.1.0-beta.12** targets testing in X-Plane on Windows x64 (x86-64-v3). It aligns the secondary-model settings and Activity header with the interface guide and adds an inset beside the vertical scrollbar in every tab. The ABI is v1. The complete beta package includes all three Q8 Phonon models and their voice catalog. In-simulator validation is pending. The planned platforms for the stable release are Windows and Linux with an x86-64-v3 CPU, and macOS 15 or later on Apple Silicon and Intel.
 
 GitHub Actions produces build artifacts for the plugins and helper. Use the [packaging steps](#package-a-build) to assemble a complete offline ZIP with the models and voices.
 
@@ -78,7 +78,7 @@ The card shows one line per loaded model in its upper-right corner and identifie
 
 The provider keeps the model catalog available after unloading. On standby, the next synthesis wakes the helper and loads the requested model. Re-enabling, resuming, or restarting the engine applies the configured load policy.
 
-**Allow clients to load another model** is off by default. When enabled, the secondary helper loads the client’s requested model on first use. It can retain one model at a time. Requests for a different model wait for the secondary helper to finish, then replace its model. The primary helper continues using the saved default. The secondary helper can also serve the default model when two syntheses are enabled and the primary helper is busy.
+**Allow clients to load another model** defaults to **Disallowed**. When enabled, the secondary helper loads the client’s requested model on first use. It can retain one model at a time. Requests for a different model wait for the secondary helper to finish, then replace its model. The primary helper continues using the saved default. The secondary helper can also serve the default model when two syntheses are enabled and the primary helper is busy.
 
 **Unload secondary model** controls how long the secondary helper keeps its last model loaded. **After each use** is the default and releases it when it has no more work. **After inactivity** keeps it for **1–60 minutes**. **When the engine stops** retains it while the engine stays active or until it needs to load a different model. When model overrides are disabled, the secondary helper releases any extra copy of the default model after use.
 
@@ -94,7 +94,7 @@ If the startup catalog cannot be read, Settings shows the error. Use **Rescan** 
 
 ### Activity and diagnostics
 
-In **Activity**, open **Subscribers** to see the currently enabled plugins that have had a synthesis request accepted since the provider was enabled. Each history card shows the delivery mode and the request status. Green marks successful requests, red marks errors and interruptions, and gray marks cancellations. Expand a card for timings, delivered audio, or error details.
+In **Activity**, **Recent Requests** lists the synthesis history. Open **Subscribers** to see the currently enabled plugins that have had a synthesis request accepted since the provider was enabled. Each history card shows the delivery mode and the request status. Green marks successful requests, red marks errors and interruptions, and gray marks cancellations. Expand a card for timings, delivered audio, or error details.
 
 The provider’s **Diagnostics** tab shows the plugin, X-Plane, SDK, Phonon and helper versions, ABI, effective CPU threads, engine RAM, engine and model state, PCM format, settings storage status, and up to eight recent incidents. **Copy diagnostics** writes these technical fields and incident codes to the system clipboard. On Linux the clipboard button uses `wl-copy` on Wayland or `xclip` on X11. The separate **X-Speech Speak Diagnostic** plugin still serves as a test client for both audio delivery modes.
 

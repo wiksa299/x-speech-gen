@@ -23,6 +23,8 @@ inline constexpr float field_label_gap = 8.f;
 inline constexpr float compact_control_label_gap = 8.f;
 float push_compact_control_style();
 void pop_compact_control_style();
+bool begin_scroll_page(const char* id);
+void draw_disclosure_triangle(bool open);
 
 class Window {
 public:

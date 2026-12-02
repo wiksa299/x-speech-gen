@@ -381,6 +381,39 @@ void check_locales(const fs::path& catalogs) {
 }
 
 #ifdef __linux__
+void check_scroll_page() {
+    current = 0;
+    bool long_page = false;
+    float page_width = 0.f, content_width = 0.f, scrollbar_width = 0.f;
+    xspeak::Window editor([&] {
+        if (xspeak::begin_scroll_page("test-scroll")) {
+            page_width = ImGui::GetWindowWidth();
+            content_width = ImGui::GetContentRegionAvail().x;
+            scrollbar_width = ImGui::GetStyle().ScrollbarSize;
+            ImGui::Dummy({content_width, long_page ? 1000.f : 20.f});
+        }
+        ImGui::EndChild();
+    });
+    editor.show("Scroll test");
+    auto& window = plugins[0].window;
+    const auto draw = [&] {
+        for (int frame = 0; frame < 3; ++frame)
+            window.drawWindowFunc(reinterpret_cast<XPLMWindowID>(&window), window.refcon);
+    };
+    for (const int width : {720, 480}) {
+        window.right = window.left + width;
+        long_page = false;
+        draw();
+        require(page_width > 0.f && content_width == page_width, "Short page reserved space for a scrollbar");
+        long_page = true;
+        draw();
+        require(content_width == page_width - scrollbar_width - 8.f, "Missing 8-unit gutter beside the scrollbar");
+        long_page = false;
+        draw();
+        require(content_width == page_width, "Page retained a gutter after its scrollbar disappeared");
+    }
+}
+
 void check_clipboard() {
     const auto paste = root / "bin/wl-paste";
     std::ofstream(paste) << "#!/bin/sh\n"
@@ -648,6 +681,7 @@ int main(int argc, char** argv) {
 #endif
     }
 #ifdef __linux__
+    check_scroll_page();
     if (argc == 6) check_clipboard();
 #endif
     fs::remove_all(root);

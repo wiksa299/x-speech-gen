@@ -75,6 +75,30 @@ void pop_compact_control_style() {
     ImGui::PopStyleVar(2);
 }
 
+bool begin_scroll_page(const char* id) {
+    if (!ImGui::BeginChild(id, {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) return false;
+    auto& page = *ImGui::GetCurrentWindow();
+    if (page.ScrollbarY) {
+        // Keep the content clear of the scrollbar without moving its left edge.
+        constexpr float scrollbar_gap = 8.f;
+        page.WorkRect.Max.x -= scrollbar_gap;
+        page.ParentWorkRect.Max.x -= scrollbar_gap;
+        page.ContentRegionRect.Max.x -= scrollbar_gap;
+    }
+    return true;
+}
+
+void draw_disclosure_triangle(bool open) {
+    const auto min = ImGui::GetItemRectMin();
+    const auto max = ImGui::GetItemRectMax();
+    const float font = ImGui::GetFontSize();
+    constexpr float scale = .70f; // Match the tree nodes used by request cards.
+    const auto color = ImGui::GetColorU32(ImGuiCol_Text);
+    const ImVec2 origin{max.x - ImGui::GetStyle().FramePadding.x - font,
+        (min.y + max.y - font * scale) * .5f};
+    ImGui::RenderArrow(ImGui::GetWindowDrawList(), origin, color, open ? ImGuiDir_Up : ImGuiDir_Down, scale);
+}
+
 Window::Window(std::function<void()> draw, int width, int height, const std::filesystem::path& fallback_font,
                bool section_headings, int minimum_width)
     : draw_content_(std::move(draw)), base_font_(fallback_font), section_headings_(section_headings) {
