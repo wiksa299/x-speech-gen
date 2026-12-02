@@ -664,9 +664,10 @@ void check_speech_profile_recovery() {
     };
     const Json english{{"voice_id", "english"}, {"language", "en"}};
     const Json french{{"voice_id", "french"}, {"language", "fr"}};
-    const Json fallback{{"models", {model("phonon-31m-en", {"en"})}}, {"voices", {english}}};
+    const Json fallback{{"models", Json::array({model("phonon-31m-en", Json::array({"en"}))})},
+                        {"voices", Json::array({english})}};
     auto full = fallback;
-    full["models"].push_back(model("phonon-40m-multilingual", {"en", "fr"}));
+    full["models"].push_back(model("phonon-40m-multilingual", Json::array({"en", "fr"})));
     full["voices"].push_back(french);
 
     SpeechProfile speech;
@@ -678,7 +679,7 @@ void check_speech_profile_recovery() {
     require(speech.current.values() == speech.preferred.values() && speech.current.voice == "french",
         "Restored catalog did not recover the selected voice");
     auto missing_voice = full;
-    missing_voice["voices"] = {english};
+    missing_voice["voices"] = Json::array({english});
     speech.refresh(missing_voice, "q8");
     require(speech.current.model == speech.preferred.model && speech.current.language == "en" &&
         speech.current.voice == "default", "A language with no installed voice did not fall back to English");

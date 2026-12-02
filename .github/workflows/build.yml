@@ -47,6 +47,8 @@ jobs:
       - name: Annotate failing tests
         if: failure() && steps.ctest.outcome == 'failure'
         shell: python
+        env:
+          PYTHONUTF8: '1'
         run: |
           from pathlib import Path
           from xml.etree import ElementTree
@@ -58,7 +60,7 @@ jobs:
                       continue
                   output = (test.findtext("system-out") or test.findtext("failure") or "Test failed").strip()
                   message = output[-1800:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-                  print(f"::error title=CTest · {test.attrib['name']}::{message}")
+                  print(f"::error title=CTest - {test.attrib['name']}::{message}")
       - name: Stage binaries
         run: cmake --install build --config Release --prefix build/stage
       - name: Gather dependency notices
