@@ -1,9 +1,8 @@
-#include "clipboard.hpp"
 #include "folder_picker.hpp"
 #include "locale.hpp"
 #include "player.hpp"
 #include "plugin.hpp"
-#include "service.hpp"
+#include "speech_profile.hpp"
 #include "preference_writer.hpp"
 #include "window.hpp"
 
@@ -37,14 +36,12 @@
 namespace {
 using namespace xspeak;
 Locale ui;
-const char* default_model = "phonon-40m-en";
 constexpr int local_client = -100;
 using Clock = std::chrono::steady_clock;
 constexpr auto memory_sample_interval = std::chrono::seconds(2);
 constexpr auto card_flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY;
+constexpr float paired_engine_fields_min_width = 430.f;
 constexpr float paired_model_fields_min_width = 470.f;
-constexpr float compact_control_size = 16.f;
-constexpr float control_label_gap = 8.f;
 constexpr ImVec4 primary_button{0.16f, 0.36f, 0.57f, 1.f};
 constexpr ImVec4 enable_button{0.18f, 0.34f, 0.27f, 1.f};
 constexpr ImVec4 disable_button{0.40f, 0.23f, 0.25f, 1.f};
@@ -288,13 +285,28 @@ void wrapped_item_tooltip(const char* text) {
     ImGui::EndTooltip();
 }
 
-void settings_label(const char* label, const char* tooltip) {
+void settings_label(const char* label, const char* tooltip = nullptr) {
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {ImGui::GetStyle().ItemSpacing.x, field_label_gap});
     ImGui::TextWrapped("%s", ui.text(label));
-    wrapped_item_tooltip(ui.text(tooltip));
+    ImGui::PopStyleVar();
+    if (tooltip) wrapped_item_tooltip(ui.text(tooltip));
+}
+
+bool begin_paired_fields(const char* id, float minimum_width) {
+    if (ImGui::GetContentRegionAvail().x < minimum_width) return false;
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {ImGui::GetStyle().CellPadding.x, field_label_gap * .5f});
+    if (ImGui::BeginTable(id, 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame)) return true;
+    ImGui::PopStyleVar();
+    return false;
+}
+
+void end_paired_fields() {
+    ImGui::EndTable();
+    ImGui::PopStyleVar();
 }
 
 struct SynthesisPreferences {
-    std::string model = default_model, language = "en", voice = "default";
+    SpeechProfile speech;
     std::string weight_format = "q8";
     bool faa = false;
     LoadPolicy load_policy = LoadPolicy::FirstUse;
@@ -305,20 +317,21 @@ struct SynthesisPreferences {
     int secondary_idle_minutes = default_idle_minutes;
     GenerationDefaults generation;
 
-    auto routing() const { return std::tie(model, weight_format, allow_secondary, secondary_unload, secondary_idle_minutes); }
-    auto selection() const { return std::tie(model, weight_format, language, voice, load_policy); }
+    auto routing() const { return std::tie(speech.current.model, weight_format, allow_secondary, secondary_unload, secondary_idle_minutes); }
+    auto selection() const { return std::tie(speech.current.model, weight_format, speech.current.language, speech.current.voice, load_policy); }
     auto primary_unload() const { return std::tie(unload_policy, idle_minutes); }
 
     void read(const Json& saved, std::string& invalid_setting);
 
-    Json options() const {
-        return {{"model",model}, {"language",language}, {"voice",voice},
+    Json options() const { return options(speech.current); }
+    Json options(const SpeechSelection& selection) const {
+        return {{"model",selection.model}, {"language",selection.language}, {"voice",selection.voice},
                 {"radio_profile",faa ? "faa" : "sera"}, {"temperature",generation.temperature},
                 {"seed",generation.seed}, {"duration_delta",generation.duration}, {"gain_db",generation.gain},
                 {"max_tokens_per_chunk",generation.tokens}};
     }
     Json serialize() const {
-        auto saved = options();
+        auto saved = options(speech.preferred);
         saved["model_load"] = load_policy == LoadPolicy::Activation ? "activation" : "first_use";
         saved["model_unload"] = unload_key(unload_policy);
         saved["model_idle_minutes"] = idle_minutes;
@@ -343,9 +356,9 @@ void SynthesisPreferences::read(const Json& saved, std::string& invalid_setting)
             return true;
         });
     };
-    load_string("model", model);
-    load_string("language", language);
-    load_string("voice", voice);
+    load_string("model", speech.preferred.model);
+    load_string("language", speech.preferred.language);
+    load_string("voice", speech.preferred.voice);
     read("radio_profile", [&](const Json& value) {
         if (value != "sera" && value != "faa") return false;
         faa = value == "faa";
@@ -412,7 +425,7 @@ private:
     void draw_settings(bool ready);
     void draw_engine_settings();
     void draw_models_folder(bool ready);
-    void draw_model_settings(bool ready);
+    bool draw_model_settings(bool ready);
     void draw_generation_settings(bool ready);
     void apply_unload_policy();
     void apply_model_policy();
@@ -423,7 +436,7 @@ private:
     void request_interface_language(int selection);
     void apply_interface_language();
     void apply_engine_preferences(const EnginePreferences& updated);
-    void apply_synthesis_preferences(const SynthesisPreferences& previous);
+    void apply_synthesis_preferences(const SynthesisPreferences& previous, bool speech_selected);
     void draw_listen(LocalAction action, bool ready);
     void start_local(LocalAction action);
     std::shared_ptr<PreferenceWriter> preference_writer;
@@ -436,7 +449,7 @@ private:
     std::map<std::uint64_t, RequestActivity> owners;
     std::deque<std::pair<std::uint64_t, RequestActivity>> activity;
     std::map<XPLMPluginID, std::string> clients;
-    std::future<bool> clipboard_copy;
+    std::shared_future<bool> clipboard_copy;
     std::optional<bool> clipboard_result;
     XPLMMenuID menu = nullptr;
     int menu_item = -1;
@@ -462,11 +475,11 @@ private:
     std::uint64_t local_request = 0;
     LocalAction local_action = LocalAction::Pronunciation;
     bool cancelling_preview = false;
-    int test_profile = XSPEAK_DEFAULT_RADIO_PROFILE, activity_filter = 0;
+    int test_profile = XSPEAK_DEFAULT_RADIO_PROFILE;
 
     const SpokenLanguage& selected_language() const {
         const auto found = std::find_if(std::begin(languages), std::end(languages),
-            [&](const auto& value) { return synthesis.language == value.code; });
+            [&](const auto& value) { return synthesis.speech.current.language == value.code; });
         return found == std::end(languages) ? languages[0] : *found;
     }
     static float tick(float, float, int, void* ref) {
@@ -585,37 +598,12 @@ void Provider::load_profile() {
     folder_draft = service->models_folder().path;
     window->include_glyphs(folder_draft);
     folder_feedback.clear();
-    const auto previous = synthesis.options();
+    synthesis.speech.refresh(catalog_cache, synthesis.weight_format);
     const auto& models = catalog_cache.at("models");
     const auto available = [&](const Json& entry) { return model_has_format(entry, synthesis.weight_format); };
     if (!draft.pending_model.empty() && std::none_of(models.begin(), models.end(), [&](const Json& entry) {
         return available(entry) && entry.value("id", "") == draft.pending_model;
     })) draft.pending_model.clear();
-    auto selected = std::find_if(models.begin(), models.end(), [&](const Json& entry) {
-        return available(entry) && entry.value("id", "") == synthesis.model;
-    });
-    if (selected == models.end()) {
-        selected = std::find_if(models.begin(), models.end(), available);
-        if (selected != models.end()) {
-            synthesis.model = selected->at("id").get<std::string>();
-            synthesis.language = "en";
-            synthesis.voice = "default";
-        }
-    }
-    if (selected != models.end()) {
-        const auto& supported = selected->at("languages");
-        if (std::find(supported.begin(), supported.end(), synthesis.language) == supported.end()) {
-            synthesis.language = "en";
-            synthesis.voice = "default";
-        }
-    }
-    if (selected != models.end() && synthesis.voice != "default") {
-        const auto& voices = catalog_cache.at("voices");
-        if (std::none_of(voices.begin(), voices.end(), [&](const Json& entry) {
-            return entry.value("voice_id", "") == synthesis.voice && entry.value("language", "") == synthesis.language;
-        })) synthesis.voice = "default";
-    }
-    if (previous != synthesis.options()) service->save_profile(synthesis.serialize());
     apply_model_policy();
     schedule_preload();
 }
@@ -625,13 +613,13 @@ void Provider::apply_unload_policy() {
 }
 
 void Provider::apply_model_policy() {
-    service->set_model_policy({synthesis.model, synthesis.weight_format, synthesis.allow_secondary, idle_timeout(synthesis.secondary_unload, synthesis.secondary_idle_minutes)});
+    service->set_model_policy({synthesis.speech.current.model, synthesis.weight_format, synthesis.allow_secondary, idle_timeout(synthesis.secondary_unload, synthesis.secondary_idle_minutes)});
 }
 
 void Provider::schedule_preload() {
     const auto& models = catalog_cache.at("models");
     const bool available = std::any_of(models.begin(), models.end(), [&](const auto& entry) {
-        return model_has_format(entry, synthesis.weight_format) && entry.value("id", "") == synthesis.model;
+        return model_has_format(entry, synthesis.weight_format) && entry.value("id", "") == synthesis.speech.current.model;
     });
     service->schedule_preload(synthesis.load_policy == LoadPolicy::Activation && available ? synthesis.options() : Json());
 }
@@ -649,11 +637,15 @@ void Provider::apply_engine_preferences(const EnginePreferences& updated) {
     engine_write = preference_writer->write(engine_preferences_path, encode_engine_preferences(updated));
 }
 
-void Provider::apply_synthesis_preferences(const SynthesisPreferences& previous) {
+void Provider::apply_synthesis_preferences(const SynthesisPreferences& previous, bool speech_selected) {
+    if (!profile_loaded) return;
+    const bool preference_changed = speech_selected && synthesis.speech.confirm();
+    if (!speech_selected && previous.weight_format != synthesis.weight_format)
+        synthesis.speech.refresh(catalog_cache, synthesis.weight_format);
     const bool route_changed = synthesis.routing() != previous.routing();
     const bool selection_changed = synthesis.selection() != previous.selection();
     const bool unload_changed = synthesis.primary_unload() != previous.primary_unload();
-    if (!profile_loaded || !(route_changed || selection_changed || unload_changed ||
+    if (!(preference_changed || route_changed || selection_changed || unload_changed ||
         synthesis.faa != previous.faa || !(synthesis.generation == previous.generation))) return;
     if (unload_changed) apply_unload_policy();
     if (route_changed) apply_model_policy();
@@ -821,7 +813,7 @@ void Provider::draw_listen(LocalAction action, bool ready) {
 void Provider::draw_models_folder(bool ready) {
     if (ImGui::BeginChild("models-folder", {}, card_flags)) {
         const auto folder = service->models_folder();
-        window->section_heading(ui.text("folder.title"));
+        window->section_heading(ui.text("folder.title"), true);
         const auto change = [&](ModelsAction action) {
             const auto status = service->configure_models(action, action == ModelsAction::Apply ? folder_draft : "");
             folder_feedback = status == XSPEAK_OK ? "" :
@@ -900,8 +892,7 @@ void Provider::draw_engine_settings() {
         ImGui::EndDisabled();
 
         ImGui::BeginDisabled(!enabled || suspended || engine.restarting || !idle);
-        const bool columns = ImGui::GetContentRegionAvail().x >= 430.f &&
-            ImGui::BeginTable("engine-limits", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame);
+        const bool columns = begin_paired_fields("engine-limits", paired_engine_fields_min_width);
         if (columns) {
             ImGui::TableNextColumn();
             settings_label("engine.threads", "engine.threads_hint");
@@ -939,7 +930,7 @@ void Provider::draw_engine_settings() {
             updated.helper.threads = std::min(updated.helper.threads, available_threads / updated.synthesis_limit);
             edited = true;
         }
-        if (columns) ImGui::EndTable();
+        if (columns) end_paired_fields();
 
         settings_label("engine.cache", "engine.cache_hint");
         ImGui::SetNextItemWidth(std::min(180.f, ImGui::GetContentRegionAvail().x));
@@ -987,19 +978,17 @@ void Provider::draw_engine_settings() {
             field.saved = field.draft;
             timeouts_changed = true;
         };
-        if (ImGui::GetContentRegionAvail().x >= 430.f) {
-            if (ImGui::BeginTable("synthesis-timeouts", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame)) {
-                for (const auto& field : fields) {
-                    ImGui::TableNextColumn();
-                    settings_label(field.label, field.tooltip);
-                }
-                ImGui::TableNextRow();
-                for (const auto& field : fields) {
-                    ImGui::TableNextColumn();
-                    draw_timeout(field);
-                }
-                ImGui::EndTable();
+        if (begin_paired_fields("synthesis-timeouts", paired_engine_fields_min_width)) {
+            for (const auto& field : fields) {
+                ImGui::TableNextColumn();
+                settings_label(field.label, field.tooltip);
             }
+            ImGui::TableNextRow();
+            for (const auto& field : fields) {
+                ImGui::TableNextColumn();
+                draw_timeout(field);
+            }
+            end_paired_fields();
         } else {
             for (const auto& field : fields) {
                 settings_label(field.label, field.tooltip);
@@ -1020,7 +1009,9 @@ void Provider::draw_engine_settings() {
     if (edited) apply_engine_preferences(updated);
 }
 
-void Provider::draw_model_settings(bool ready) {
+bool Provider::draw_model_settings(bool ready) {
+    auto& speech = synthesis.speech.current;
+    bool model_selected = false;
     if (ImGui::BeginChild("model-settings", {}, card_flags)) {
         const auto room = ImGui::GetContentRegionAvail().x;
         const auto right_edge = ImGui::GetCursorPosX() + room;
@@ -1049,29 +1040,28 @@ void Provider::draw_model_settings(bool ready) {
             status_line(secondary_label.c_str(), secondary_loaded ? status_green : status_amber);
         }
         ImGui::BeginDisabled(!ready || local_request || player->playing());
-        const bool columns = room >= paired_model_fields_min_width &&
-            ImGui::BeginTable("model-selection", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame);
+        const bool columns = begin_paired_fields("model-selection", paired_model_fields_min_width);
         const auto& format = draft.pending_weight_format.empty() ? synthesis.weight_format : draft.pending_weight_format;
         if (columns) {
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(ui.text("models.primary"));
+            settings_label("models.primary");
             ImGui::TableNextColumn();
             settings_label("models.weight_format", "models.quantization_hint");
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
         } else {
-            ImGui::TextUnformatted(ui.text("models.primary"));
+            settings_label("models.primary");
         }
         ImGui::SetNextItemWidth(-1);
         if (catalog_cache.is_object()) {
-            const auto& candidate = draft.pending_model.empty() ? synthesis.model : draft.pending_model;
+            const auto& candidate = draft.pending_model.empty() ? speech.model : draft.pending_model;
             const auto& models = catalog_cache.at("models");
             if (ImGui::BeginCombo("##model", ui.text(model_key(candidate)))) {
                 for (const auto& entry : models) {
                     if (!model_has_format(entry, format)) continue;
                     const auto id = entry.value("id", "");
                     if (ImGui::Selectable(ui.label(model_key(id)), id == candidate))
-                        draft.pending_model = id == synthesis.model ? std::string{} : id;
+                        draft.pending_model = id == speech.model && id == synthesis.speech.preferred.model ? std::string{} : id;
                 }
                 ImGui::EndCombo();
             }
@@ -1085,9 +1075,9 @@ void Provider::draw_model_settings(bool ready) {
             const std::string requested = format_index == 0 ? "q8" : "safetensors";
             draft.pending_weight_format = requested == synthesis.weight_format ? std::string{} : requested;
         }
-        if (columns) ImGui::EndTable();
+        if (columns) end_paired_fields();
         if (catalog_cache.is_object() && (!draft.pending_model.empty() || !draft.pending_weight_format.empty())) {
-            const auto& candidate = draft.pending_model.empty() ? synthesis.model : draft.pending_model;
+            const auto& candidate = draft.pending_model.empty() ? speech.model : draft.pending_model;
             const auto& pending_format = draft.pending_weight_format.empty() ? synthesis.weight_format : draft.pending_weight_format;
             const auto& models = catalog_cache.at("models");
             const auto selected = std::find_if(models.begin(), models.end(), [&](const Json& entry) {
@@ -1097,12 +1087,15 @@ void Provider::draw_model_settings(bool ready) {
             ImGui::PushStyleColor(ImGuiCol_Button, primary_button);
             if (ImGui::Button(ui.label(draft.pending_model.empty() ? "models.apply_format" : "models.use")) &&
                 selected != models.end()) {
-                if (!draft.pending_model.empty()) synthesis.model = std::exchange(draft.pending_model, {});
+                if (!draft.pending_model.empty()) {
+                    speech.model = std::exchange(draft.pending_model, {});
+                    model_selected = true;
+                }
                 if (!draft.pending_weight_format.empty()) synthesis.weight_format = std::exchange(draft.pending_weight_format, {});
                 const auto& supported = selected->at("languages");
-                if (std::find(supported.begin(), supported.end(), synthesis.language) == supported.end()) {
-                    synthesis.language = "en";
-                    synthesis.voice = "default";
+                if (std::find(supported.begin(), supported.end(), speech.language) == supported.end()) {
+                    speech.language = "en";
+                    speech.voice = "default";
                 }
             }
             ImGui::PopStyleColor();
@@ -1113,50 +1106,47 @@ void Provider::draw_model_settings(bool ready) {
         const auto load_labels = std::array{ui.text("models.first_use"), ui.text("models.activation")};
         const auto unload_labels = std::array{ui.text("models.after_use"), ui.text("models.deactivation"),
                                              ui.text("models.inactivity")};
-        const float gap = ImGui::GetStyle().ItemSpacing.x;
-        const bool two_columns = room >= paired_model_fields_min_width;
-        const float column = (room - gap) / 2;
-        const float right = ImGui::GetCursorPosX() + column + gap;
-        ImGui::TextUnformatted(ui.text("models.load"));
+        const bool two_columns = begin_paired_fields("model-policies", paired_model_fields_min_width);
+        if (two_columns) ImGui::TableNextColumn();
+        settings_label("models.load");
         if (two_columns) {
-            ImGui::SameLine(right);
-            ImGui::TextUnformatted(ui.text("models.unload"));
+            ImGui::TableNextColumn();
+            settings_label("models.unload");
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
         }
         int load = static_cast<int>(synthesis.load_policy), unload = static_cast<int>(synthesis.unload_policy);
-        ImGui::SetNextItemWidth(two_columns ? column : -1);
+        ImGui::SetNextItemWidth(-1);
         if (ImGui::Combo("##load-model", &load, load_labels.data(), int(load_labels.size())))
             synthesis.load_policy = static_cast<LoadPolicy>(load);
-        if (two_columns) ImGui::SameLine(right);
-        else ImGui::TextUnformatted(ui.text("models.unload"));
+        if (two_columns) ImGui::TableNextColumn();
+        else settings_label("models.unload");
         ImGui::SetNextItemWidth(-1);
         if (ImGui::Combo("##unload-model", &unload, unload_labels.data(), int(unload_labels.size())))
             synthesis.unload_policy = static_cast<UnloadPolicy>(unload);
+        if (two_columns) end_paired_fields();
         if (synthesis.unload_policy == UnloadPolicy::Inactivity) {
-            ImGui::TextUnformatted(ui.text("models.primary_idle_minutes"));
+            settings_label("models.primary_idle_minutes");
             ImGui::SetNextItemWidth(-1);
             ImGui::SliderInt("##model-idle-minutes", &draft.idle_minutes_draft, 1, 60);
             if (ImGui::IsItemDeactivatedAfterEdit()) synthesis.idle_minutes = draft.idle_minutes_draft;
         }
         ImGui::BeginDisabled(service->busy() || !owners.empty());
-        const auto font_size = ImGui::GetFontSize();
-        const auto checkbox_height = std::max(compact_control_size, font_size);
-        const auto& style = ImGui::GetStyle();
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {style.FramePadding.x, (checkbox_height - font_size) * 0.5f});
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, {control_label_gap, style.ItemInnerSpacing.y});
+        const auto checkbox_height = push_compact_control_style();
         ImGui::Checkbox(ui.label("models.allow_secondary"), &synthesis.allow_secondary);
-        ImGui::PopStyleVar(2);
-        const auto label_left = ImGui::GetItemRectMin().x + checkbox_height + control_label_gap;
+        pop_compact_control_style();
+        const auto label_left = ImGui::GetItemRectMin().x + checkbox_height + compact_control_label_gap;
         if (ImGui::GetMousePos().x >= label_left)
             wrapped_item_tooltip(ui.text("models.secondary_hint"));
         ImGui::EndDisabled();
         ImGui::BeginDisabled(!synthesis.allow_secondary);
         int secondary = static_cast<int>(synthesis.secondary_unload);
-        ImGui::TextUnformatted(ui.text("models.secondary_unload"));
+        settings_label("models.secondary_unload");
         ImGui::SetNextItemWidth(-1);
         if (ImGui::Combo("##secondary-unload", &secondary, unload_labels.data(), int(unload_labels.size())))
             synthesis.secondary_unload = static_cast<UnloadPolicy>(secondary);
         if (synthesis.allow_secondary && synthesis.secondary_unload == UnloadPolicy::Inactivity) {
-            ImGui::TextUnformatted(ui.text("models.secondary_idle_minutes"));
+            settings_label("models.secondary_idle_minutes");
             ImGui::SetNextItemWidth(-1);
             ImGui::SliderInt("##secondary-idle-minutes", &draft.secondary_idle_draft, 1, 60);
             if (ImGui::IsItemDeactivatedAfterEdit()) synthesis.secondary_idle_minutes = draft.secondary_idle_draft;
@@ -1166,6 +1156,7 @@ void Provider::draw_model_settings(bool ready) {
         if (!status.error.empty()) ImGui::TextWrapped("%s", status.error.c_str());
     }
     ImGui::EndChild();
+    return model_selected;
 }
 
 void Provider::draw_generation_settings(bool ready) {
@@ -1173,8 +1164,7 @@ void Provider::draw_generation_settings(bool ready) {
         window->section_heading(ui.text("generation.title"));
         ImGui::TextWrapped("%s", ui.text("generation.defaults_hint"));
         ImGui::BeginDisabled(!ready);
-        const bool columns = ImGui::GetContentRegionAvail().x >= 430.f &&
-            ImGui::BeginTable("generation-options", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame);
+        const bool columns = begin_paired_fields("generation-options", paired_engine_fields_min_width);
         const auto draw_pair = [&](const char* left, const char* left_hint, const char* right, const char* right_hint,
                                    auto draw_left, auto draw_right) {
             if (columns) {
@@ -1227,7 +1217,7 @@ void Provider::draw_generation_settings(bool ready) {
             int guidance = 1;
             ImGui::InputInt("##guidance", &guidance, 0, 0, ImGuiInputTextFlags_ReadOnly);
         });
-        if (columns) ImGui::EndTable();
+        if (columns) end_paired_fields();
         if (ImGui::Button(ui.label("generation.reset"))) synthesis.generation = draft.generation_draft = GenerationDefaults{};
         ImGui::EndDisabled();
     }
@@ -1235,25 +1225,27 @@ void Provider::draw_generation_settings(bool ready) {
 }
 
 void Provider::draw_settings(bool ready) {
+    auto& speech = synthesis.speech.current;
     draw_engine_settings();
     ready = ready && service->ready();
     const auto previous = synthesis;
-    draw_model_settings(ready);
+    bool speech_selected = draw_model_settings(ready);
     draw_models_folder(ready);
     if (ImGui::BeginChild("voice-settings", {}, card_flags)) {
         window->section_heading(ui.text("voice.title"));
         ImGui::BeginDisabled(!ready || local_request || player->playing());
-        const bool paired = ImGui::GetContentRegionAvail().x >= paired_model_fields_min_width &&
-            ImGui::BeginTable("voice-selection", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchSame);
+        const bool paired = begin_paired_fields("voice-selection", paired_model_fields_min_width);
         const bool catalog_available = catalog_cache.is_object();
-        const bool language_available = catalog_available && synthesis.model == "phonon-40m-multilingual";
+        const bool language_available = catalog_available && speech.model == "phonon-40m-multilingual" &&
+            std::any_of(catalog_cache.at("voices").begin(), catalog_cache.at("voices").end(),
+                [](const Json& voice) { return voice.at("language") != "en"; });
         if (paired) ImGui::TableNextColumn();
         ImGui::BeginDisabled(!language_available);
-        ImGui::TextWrapped("%s", ui.text("voice.language"));
+        settings_label("voice.language");
         ImGui::EndDisabled();
         if (paired) {
             ImGui::TableNextColumn();
-            ImGui::TextWrapped("%s", ui.text("voice.selection"));
+            settings_label("voice.selection");
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
         }
@@ -1261,40 +1253,49 @@ void Provider::draw_settings(bool ready) {
         ImGui::SetNextItemWidth(-1);
         if (ImGui::BeginCombo("##voice-language", catalog_available ? ui.text(selected_language().name) : "—")) {
             for (const auto& item : languages) {
-                if (ImGui::Selectable(ui.label(item.name), synthesis.language == item.code) && synthesis.language != item.code) {
-                    synthesis.language = item.code;
-                    synthesis.voice = "default";
+                if (!language_has_voice(catalog_cache.at("voices"), item.code)) continue;
+                if (ImGui::Selectable(ui.label(item.name), speech.language == item.code)) {
+                    speech_selected = true;
+                    if (speech.language == item.code) continue;
+                    speech.language = item.code;
+                    speech.voice = "default";
                 }
             }
             ImGui::EndCombo();
         }
         ImGui::EndDisabled();
         if (paired) ImGui::TableNextColumn();
-        else ImGui::TextWrapped("%s", ui.text("voice.selection"));
+        else settings_label("voice.selection");
         ImGui::SetNextItemWidth(-1);
         if (catalog_available) {
             const auto& voices = catalog_cache.at("voices");
-            const auto selected = synthesis.voice == "default" ? voices.end() :
+            const auto selected = speech.voice == "default" ? voices.end() :
                 std::find_if(voices.begin(), voices.end(), [&](const auto& entry) {
-                    return entry.value("voice_id", "") == synthesis.voice;
+                    return entry.value("voice_id", "") == speech.voice;
                 });
             const std::string current_voice_name = selected == voices.end() ?
                 ui.text("voice.default") : selected->value("name", "");
             if (ImGui::BeginCombo("##default-voice", current_voice_name.c_str())) {
                 window->edit_text("##voice-search", search, 0, ui.text("voice.search"));
-                if (ImGui::Selectable(ui.label("voice.default"), synthesis.voice == "default")) synthesis.voice = "default";
+                if (ImGui::Selectable(ui.label("voice.default"), speech.voice == "default")) {
+                    speech.voice = "default";
+                    speech_selected = true;
+                }
                 auto folded = [](std::string value) {
                     for (auto& ch : value) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
                     return value;
                 };
                 const auto query = folded(search);
                 for (const auto& entry : voices) {
-                    if (entry.value("language", "") != synthesis.language) continue;
+                    if (entry.value("language", "") != speech.language) continue;
                     const auto name = entry.value("name", "") + " (" + entry.value("locale", "") + ")";
                     const auto id = entry.value("voice_id", "");
                     if (folded(name).find(query) == std::string::npos && folded(id).find(query) == std::string::npos)
                         continue;
-                    if (ImGui::Selectable((name + "###" + id).c_str(), id == synthesis.voice)) synthesis.voice = id;
+                    if (ImGui::Selectable((name + "###" + id).c_str(), id == speech.voice)) {
+                        speech.voice = id;
+                        speech_selected = true;
+                    }
                 }
                 ImGui::EndCombo();
             }
@@ -1303,7 +1304,7 @@ void Provider::draw_settings(bool ready) {
             if (ImGui::BeginCombo("##default-voice", "—")) ImGui::EndCombo();
             ImGui::EndDisabled();
         }
-        if (paired) ImGui::EndTable();
+        if (paired) end_paired_fields();
         ImGui::EndDisabled();
         draw_listen(LocalAction::Voice, ready);
         ImGui::TextWrapped("%s", ui.text("voice.default_help"));
@@ -1314,16 +1315,12 @@ void Provider::draw_settings(bool ready) {
     if (ImGui::BeginChild("radio-settings", {}, card_flags)) {
         window->section_heading(ui.text("radio.default"));
         ImGui::BeginDisabled(!ready || local_request);
-        const auto font_size = ImGui::GetFontSize();
-        const auto radio_size = std::max(compact_control_size, font_size);
-        const auto& style = ImGui::GetStyle();
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {style.FramePadding.x, (radio_size - font_size) * 0.5f});
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, {control_label_gap, style.ItemInnerSpacing.y});
+        const auto radio_size = push_compact_control_style();
         if (ImGui::RadioButton(ui.label("radio.sera"), !synthesis.faa)) synthesis.faa = false;
         const auto* faa_label = ui.label("radio.faa");
-        same_line_if_fits(radio_size + control_label_gap + ImGui::CalcTextSize(faa_label, nullptr, true).x);
+        same_line_if_fits(radio_size + compact_control_label_gap + ImGui::CalcTextSize(faa_label, nullptr, true).x);
         if (ImGui::RadioButton(faa_label, synthesis.faa)) synthesis.faa = true;
-        ImGui::PopStyleVar(2);
+        pop_compact_control_style();
         ImGui::EndDisabled();
         ImGui::TextWrapped("%s", ui.text("radio.hint"));
         const auto error = service->preferences_error();
@@ -1335,7 +1332,7 @@ void Provider::draw_settings(bool ready) {
     }
     ImGui::EndChild();
     if (ImGui::BeginChild("interface-settings", {}, card_flags)) {
-        window->section_heading(ui.text("interface.language"));
+        window->section_heading(ui.text("interface.language"), true);
         const char* choices[] = {ui.text("interface.auto"), "English", "Français", "Español"};
         ImGui::SetNextItemWidth(-1);
         int selection = requested_language;
@@ -1344,7 +1341,7 @@ void Provider::draw_settings(bool ready) {
         if (language_save_failed) ImGui::TextWrapped("%s", ui.text("error.preferences"));
     }
     ImGui::EndChild();
-    apply_synthesis_preferences(previous);
+    apply_synthesis_preferences(previous, speech_selected);
 }
 
 void Provider::draw_test(bool ready) {
@@ -1353,17 +1350,17 @@ void Provider::draw_test(bool ready) {
         ImGui::BeginDisabled(!ready || local_request != 0);
         const char* profiles[] = {synthesis.faa ? ui.text("radio.inherit_faa") : ui.text("radio.inherit_sera"),
                                   ui.text("radio.sera"), ui.text("radio.faa")};
-        if (ImGui::Combo(ui.label("test.profile"), &test_profile, profiles, IM_ARRAYSIZE(profiles))) {
+        if (ImGui::Combo("###test.profile", &test_profile, profiles, IM_ARRAYSIZE(profiles))) {
             prepared.clear();
             info.clear();
         }
-        ImGui::TextUnformatted(ui.text("test.sample"));
+        settings_label("test.sample");
         if (window->edit_text("##sample", text, 92)) {
             prepared.clear();
             info.clear();
         }
         ImGui::EndDisabled();
-        ImGui::TextUnformatted(ui.text("test.prepared"));
+        settings_label("test.prepared");
         const bool preparing = local_request && local_action == LocalAction::Pronunciation;
         if (preparing) {
             const auto* state = cancelling_preview ? "test.cancelling" :
@@ -1417,26 +1414,24 @@ void Provider::draw_activity() {
         ImGui::PopTextWrapPos();
         ImGui::EndPopup();
     }
-    const char* modes[] = {ui.text("activity.all"), ui.text("activity.stream"), ui.text("activity.complete")};
-    ImGui::SetNextItemWidth(std::min(220.f, room));
-    ImGui::Combo(ui.label("activity.mode"), &activity_filter, modes, IM_ARRAYSIZE(modes));
-    bool visible = false;
     for (const auto& entry : activity) {
         const auto& row = entry.second;
         const bool stream = row.delivery == XSPEAK_STREAM;
-        if ((activity_filter == 1 && !stream) || (activity_filter == 2 && stream)) continue;
-        visible = true;
         const auto id = std::to_string(entry.first);
         ImGui::PushID(id.c_str());
         const char* status = row.status == XSPEAK_OK ? ui.text("activity.completed") :
                              row.chunks && row.status != XSPEAK_CANCELLED ? ui.text("activity.interrupted") : ui.text(status_key(row.status));
         const auto color = row.status == XSPEAK_OK ? status_green :
                            row.status == XSPEAK_CANCELLED ? IM_COL32(179, 189, 202, 255) : status_red;
-        if (ImGui::BeginChild("request", {}, card_flags)) {
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {style.WindowPadding.x, 12.f});
+        const bool visible = ImGui::BeginChild("request", {}, card_flags);
+        ImGui::PopStyleVar();
+        if (visible) {
             bool open = false;
             const auto indent = ImGui::GetTreeNodeToLabelSpacing();
             const auto status_width = ImGui::CalcTextSize(status).x;
             const auto status_column = std::min(status_width + 2.f, ImGui::GetContentRegionAvail().x * .45f);
+            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {style.CellPadding.x, 0.f});
             if (ImGui::BeginTable("request-heading", 2, ImGuiTableFlags_NoPadOuterX)) {
                 ImGui::TableSetupColumn("##client", ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn("##status", ImGuiTableColumnFlags_WidthFixed, status_column);
@@ -1458,8 +1453,11 @@ void Provider::draw_activity() {
                     ImGui::TextWrapped("%s", status);
                 }
                 ImGui::PopStyleColor();
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {style.ItemSpacing.x, 6.f});
                 ImGui::EndTable();
+                ImGui::PopStyleVar();
             }
+            ImGui::PopStyleVar();
             ImGui::Indent(indent);
             ImGui::TextDisabled("%s  ·  %s", stream ? ui.text("activity.stream") : ui.text("activity.complete"), row.time.c_str());
             if (open) {
@@ -1493,9 +1491,11 @@ void Provider::draw_activity() {
             ImGui::Unindent(indent);
         }
         ImGui::EndChild();
+        if (&entry != &activity.back())
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - style.ItemSpacing.y + 8.f);
         ImGui::PopID();
     }
-    if (!visible) ImGui::TextDisabled("%s", ui.text("activity.empty"));
+    if (activity.empty()) ImGui::TextDisabled("%s", ui.text("activity.empty"));
     else ImGui::TextWrapped("%s", ui.text("activity.hint"));
 }
 
@@ -1546,6 +1546,7 @@ void Provider::draw_diagnostic() {
     if (clipboard_copy.valid() && clipboard_copy.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         try { clipboard_result = clipboard_copy.get(); }
         catch (const std::exception&) { clipboard_result = false; }
+        clipboard_copy = {};
     }
 
     ImGui::BeginDisabled(clipboard_copy.valid());
@@ -1561,9 +1562,7 @@ void Provider::draw_diagnostic() {
         }
         clipboard_result.reset();
         try {
-            clipboard_copy = std::async(std::launch::async, [report = std::move(report)] {
-                return copy_clipboard_text(report);
-            });
+            clipboard_copy = window->copy_text(std::move(report));
         } catch (const std::exception&) { clipboard_result = false; }
     }
     ImGui::EndDisabled();

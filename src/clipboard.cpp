@@ -3,7 +3,11 @@
 #include <algorithm>
 
 #ifdef _WIN32
-#include <windows.h>
+#include "process.hpp"
+
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #else
 #include <cerrno>
 #include <chrono>
@@ -34,49 +38,63 @@ constexpr std::size_t max_paste_bytes = 128 * 1024;
 }
 
 #ifdef _WIN32
-bool copy_clipboard_text(const std::string& text) {
-    const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(), -1, nullptr, 0);
-    if (!length) return false;
-    const auto handle = GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(length) * sizeof(wchar_t));
-    if (!handle) return false;
-    auto* buffer = static_cast<wchar_t*>(GlobalLock(handle));
-    const bool converted = buffer &&
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(), -1, buffer, length) != 0;
-    if (buffer) GlobalUnlock(handle);
-
-    bool copied = false;
-    if (converted) {
-        const auto owner = CreateWindowExW(0, L"Static", nullptr, 0, 0, 0, 0, 0,
-                                          HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
-        if (owner && OpenClipboard(owner)) {
-            copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, handle);
-            CloseClipboard();
+namespace {
+std::optional<std::string> run_clipboard(const fs::path& helper, const std::atomic_bool& stop, Json request) {
+    using namespace std::chrono_literals;
+    if (helper.empty() || stop.load(std::memory_order_relaxed)) return std::nullopt;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool input = false;
+    Process process(helper, [&] {
+        std::lock_guard lock(mutex);
+        input = true;
+        changed.notify_one();
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    request["type"] = "clipboard";
+    request["protocol"] = protocol_version;
+    if (!process.start()) return std::nullopt;
+    if (!process.send(request)) { process.stop(false); return std::nullopt; }
+    std::string text;
+    bool finished = false, ok = false;
+    std::unique_lock lock(mutex);
+    while (!finished && !stop.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < deadline) {
+        if (!changed.wait_for(lock, 5ms, [&] { return input; })) continue;
+        input = false;
+        lock.unlock();
+        const auto batch = process.receive();
+        for (const auto& frame : batch.frames) {
+            const auto& reply = frame.message;
+            if (reply.is_object() && reply.value("type", "") == "clipboard") {
+                const auto part = reply.find("text");
+                if (part != reply.end() && part->is_string()) {
+                    const auto& chunk = part->get_ref<const std::string&>();
+                    if (chunk.size() <= max_paste_bytes - text.size()) {
+                        text += chunk;
+                        continue;
+                    }
+                } else {
+                    ok = reply.value("ok", false);
+                }
+            }
+            finished = true;
+            break;
         }
-        if (owner) DestroyWindow(owner);
+        if (batch.end != ChannelEnd::Open || batch.write_closed) break;
+        lock.lock();
     }
-    if (!copied) GlobalFree(handle);
-    return copied;
+    if (lock.owns_lock()) lock.unlock();
+    if (!ok) process.stop(false);
+    return ok ? std::optional{std::move(text)} : std::nullopt;
+}
 }
 
-std::optional<std::string> paste_clipboard_text() {
-    if (!OpenClipboard(nullptr)) return std::nullopt;
-    struct CloseClipboardOnExit { ~CloseClipboardOnExit() { CloseClipboard(); } } close;
-    const auto handle = GetClipboardData(CF_UNICODETEXT);
-    if (!handle) return std::nullopt;
-    const auto* text = static_cast<const wchar_t*>(GlobalLock(handle));
-    if (!text) return std::nullopt;
-    struct UnlockOnExit { HGLOBAL handle; ~UnlockOnExit() { GlobalUnlock(handle); } } unlock{handle};
-    const auto count = std::min(GlobalSize(handle) / sizeof(wchar_t), max_paste_bytes + 1);
-    const auto* end = std::find(text, text + count, L'\0');
-    if (end == text + count) return std::nullopt;
-    if (end == text) return std::string{};
-    const auto length = static_cast<int>(end - text);
-    const auto bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, length, nullptr, 0, nullptr, nullptr);
-    if (bytes <= 0 || static_cast<std::size_t>(bytes) > max_paste_bytes) return std::nullopt;
-    std::string result(bytes, '\0');
-    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, length, result.data(), bytes, nullptr, nullptr))
-        return std::nullopt;
-    return result;
+bool copy_clipboard_text(const fs::path& helper, const std::atomic_bool& stop, const std::string& text) {
+    return run_clipboard(helper, stop, {{"text", text}}).has_value();
+}
+
+std::optional<std::string> paste_clipboard_text(const fs::path& helper, const std::atomic_bool& stop) {
+    return run_clipboard(helper, stop, Json::object());
 }
 #else
 namespace {
@@ -94,8 +112,9 @@ File clipboard_file() {
     return file;
 }
 
-bool run_clipboard(std::initializer_list<const char*> command, int input, int output, Clock::time_point deadline) {
-    if (Clock::now() >= deadline) return false;
+bool run_clipboard(std::initializer_list<const char*> command, int input, int output, Clock::time_point deadline,
+                   const std::atomic_bool& stop) {
+    if (stop.load(std::memory_order_relaxed) || Clock::now() >= deadline) return false;
     std::vector<char*> arguments;
     for (auto* arg : command) arguments.push_back(const_cast<char*>(arg));
     arguments.push_back(nullptr);
@@ -115,8 +134,13 @@ bool run_clipboard(std::initializer_list<const char*> command, int input, int ou
 #else
     auto* environment = environ;
 #endif
-    const bool launched = redirected &&
-        posix_spawnp(&child, arguments.front(), &actions, nullptr, arguments.data(), environment) == 0;
+    posix_spawnattr_t attributes;
+    const bool initialized = posix_spawnattr_init(&attributes) == 0;
+    const bool launched = redirected && initialized &&
+        posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP) == 0 &&
+        posix_spawnattr_setpgroup(&attributes, 0) == 0 &&
+        posix_spawnp(&child, arguments.front(), &actions, &attributes, arguments.data(), environment) == 0;
+    if (initialized) posix_spawnattr_destroy(&attributes);
     posix_spawn_file_actions_destroy(&actions);
     if (!launched) return false;
 
@@ -128,8 +152,8 @@ bool run_clipboard(std::initializer_list<const char*> command, int input, int ou
         struct stat info{};
         const bool oversized = output >= 0 && fstat(output, &info) == 0 && info.st_size >= 0 &&
             static_cast<std::uintmax_t>(info.st_size) > max_paste_bytes;
-        if (oversized || Clock::now() >= deadline) {
-            kill(child, SIGKILL);
+        if (stop.load(std::memory_order_relaxed) || oversized || Clock::now() >= deadline) {
+            kill(-child, SIGKILL);
             while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
             return false;
         }
@@ -138,13 +162,13 @@ bool run_clipboard(std::initializer_list<const char*> command, int input, int ou
 }
 }
 
-bool copy_clipboard_text(const std::string& text) {
+bool copy_clipboard_text(const std::filesystem::path&, const std::atomic_bool& stop, const std::string& text) {
     auto input = clipboard_file();
     if (!input || std::fwrite(text.data(), 1, text.size(), input.get()) != text.size()) return false;
     const auto deadline = Clock::now() + clipboard_timeout;
     const auto copy_with = [&](std::initializer_list<const char*> command) {
         return std::fseek(input.get(), 0, SEEK_SET) == 0 &&
-            run_clipboard(command, fileno(input.get()), -1, deadline);
+            run_clipboard(command, fileno(input.get()), -1, deadline, stop);
     };
 #ifdef __APPLE__
     return copy_with({"/usr/bin/env", "LC_ALL=en_US.UTF-8", "/usr/bin/pbcopy"});
@@ -154,11 +178,11 @@ bool copy_clipboard_text(const std::string& text) {
 #endif
 }
 
-std::optional<std::string> paste_clipboard_text() {
+std::optional<std::string> paste_clipboard_text(const std::filesystem::path&, const std::atomic_bool& stop) {
     const auto deadline = Clock::now() + clipboard_timeout;
     const auto paste_with = [&](std::initializer_list<const char*> command) -> std::optional<std::string> {
         auto output = clipboard_file();
-        if (!output || !run_clipboard(command, -1, fileno(output.get()), deadline) ||
+        if (!output || !run_clipboard(command, -1, fileno(output.get()), deadline, stop) ||
             std::fseek(output.get(), 0, SEEK_SET) != 0) return std::nullopt;
         struct stat info{};
         if (fstat(fileno(output.get()), &info) != 0 || info.st_size < 0 ||

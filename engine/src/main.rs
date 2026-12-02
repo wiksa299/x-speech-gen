@@ -1,4 +1,5 @@
 mod locale;
+mod model_files;
 mod prepare;
 mod transport;
 
@@ -155,6 +156,62 @@ impl WeightFormat {
     }
 }
 
+fn validate_model_file<T>(path: &Path, validate: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    (|| {
+        ensure!(path.is_file(), "Expected a regular file");
+        validate(path)
+    })()
+    .with_context(|| {
+        locale::format_message("error.model_file", &[("path", &path.display().to_string())])
+    })
+}
+
+fn inspect_model(path: &Path, errors: &mut Vec<anyhow::Error>) -> (Vec<WeightFormat>, bool) {
+    let mut formats = Vec::new();
+    for format in [WeightFormat::Q8, WeightFormat::Safetensors] {
+        let file = path.join(format.filename());
+        if !file.is_file() {
+            continue;
+        }
+        let validate = match format {
+            WeightFormat::Q8 => model_files::gguf,
+            WeightFormat::Safetensors => model_files::safetensors,
+        };
+        match validate_model_file(&file, validate) {
+            Ok(()) => formats.push(format),
+            Err(error) => errors.push(error),
+        }
+    }
+    if formats.is_empty() {
+        return (formats, false);
+    }
+    let supporting_files = (|| -> Result<bool> {
+        let config = validate_model_file(&path.join("config.json"), |file| {
+            Ok(ptts::checkpoint::read_config(file)?)
+        })?;
+        validate_model_file(&path.join("tokenizer.json"), |file| {
+            ensure!(
+                file.metadata()?.len() <= 8 * 1024 * 1024,
+                "Tokenizer exceeds the size limit"
+            );
+            ptts::tok::Tok::open(file)?;
+            Ok(())
+        })?;
+        validate_model_file(
+            &path.join("default-voice.safetensors"),
+            model_files::safetensors,
+        )?;
+        Ok(config.cfg_null_audio_empty)
+    })();
+    match supporting_files {
+        Ok(guidance) => (formats, guidance),
+        Err(error) => {
+            errors.push(error);
+            (Vec::new(), false)
+        }
+    }
+}
+
 impl Model {
     fn weight_format(&self, requested: Option<WeightFormat>) -> Result<WeightFormat> {
         requested
@@ -226,7 +283,8 @@ impl Engine {
                     ids.insert(voice.voice_id.clone()) && ids.len() <= 256,
                     crate::locale::message("error.catalog_ids")
                 );
-                if root.join(&voice.filename).is_file() {
+                let path = root.join(&voice.filename);
+                if path.is_file() && model_files::safetensors(&path).is_ok() {
                     voices.push(voice);
                 }
             }
@@ -234,39 +292,31 @@ impl Engine {
                 (&a.language, &a.name, &a.voice_id).cmp(&(&b.language, &b.name, &b.voice_id))
             });
         }
-        let models = MODELS
+        let mut errors = Vec::new();
+        let models: Vec<_> = MODELS
             .iter()
             .map(|&(id, languages)| {
-                let path = root.join("models").join(id);
-                let formats: Vec<_> = [WeightFormat::Q8, WeightFormat::Safetensors]
-                    .into_iter()
-                    .filter(|format| path.join(format.filename()).is_file())
-                    .collect();
-                let format = if formats.contains(&WeightFormat::Q8) {
-                    "q8"
-                } else if formats.contains(&WeightFormat::Safetensors) {
-                    "safetensors"
-                } else {
-                    ""
+                let (formats, guidance) = inspect_model(&root.join("models").join(id), &mut errors);
+                let format = match formats.first() {
+                    Some(WeightFormat::Q8) => "q8",
+                    Some(WeightFormat::Safetensors) => "safetensors",
+                    None => "",
                 };
-                let guidance = fs::read(path.join("config.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .and_then(|value| value.get("cfg_null_audio_empty").and_then(Value::as_bool))
-                    .unwrap_or(false);
                 Model {
                     id,
                     languages,
                     format,
+                    available: !formats.is_empty(),
                     formats,
                     guidance,
-                    available: !format.is_empty()
-                        && path.join("config.json").is_file()
-                        && path.join("tokenizer.json").is_file()
-                        && path.join("default-voice.safetensors").is_file(),
                 }
             })
             .collect();
+        if !models.iter().any(|model| model.available)
+            && let Some(error) = errors.into_iter().next()
+        {
+            return Err(error);
+        }
         Ok(Self {
             root,
             models,

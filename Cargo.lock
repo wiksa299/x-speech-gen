@@ -1237,12 +1237,13 @@ dependencies = [
 
 [[package]]
 name = "xspeak-engine"
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 dependencies = [
  "anyhow",
  "hound",
  "ptts",
  "rayon",
+ "safetensors",
  "serde",
  "serde_json",
  "windows-sys",

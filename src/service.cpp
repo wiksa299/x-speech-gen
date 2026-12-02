@@ -22,16 +22,43 @@ namespace xspeak {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
+struct InstalledCatalog {
+    std::string path;
+    Json entries;
+};
+using CatalogPtr = std::shared_ptr<const InstalledCatalog>;
+
+struct CatalogSelection {
+    std::string model, format, voice;
+    std::optional<std::string> language;
+    double guidance;
+
+    explicit CatalogSelection(const Json& options)
+        : model(options.value("model", "phonon-40m-en")), format(options.value("weight_format", "")),
+          voice(options.value("voice", "default")), guidance(options.value("guidance", 1.)) {
+        if (options.contains("language")) language = options.at("language").get<std::string>();
+    }
+    std::uint32_t validate(const Json& catalog) const;
+};
+
 struct SynthesisJob {
     int client;
     std::uint64_t id;
     std::uint32_t delivery;
-    std::string model;
+    CatalogSelection selection;
     std::string frame;
     bool preview;
     Clock::time_point accepted;
     std::optional<Clock::time_point> started;
     bool secondary_only = false;
+    CatalogPtr validated_catalog;
+
+    std::uint32_t validate(const CatalogPtr& catalog) {
+        if (validated_catalog == catalog) return XSPEAK_OK;
+        const auto status = selection.validate(catalog->entries);
+        if (status == XSPEAK_OK) validated_catalog = catalog;
+        return status;
+    }
 
     Event terminal(std::uint32_t status, std::string detail = {}, Json stats = {}) const {
         const auto queue_ms = std::chrono::duration<double, std::milli>(
@@ -122,10 +149,10 @@ bool valid_catalog(const Json& catalog) {
 
 SynthesisJob encode_synthesis(int client, std::uint64_t id, std::string text, Json options,
                               std::uint32_t delivery, bool preview) {
-    auto model = options.value("model", "phonon-40m-en");
+    CatalogSelection selection(options);
     auto frame = Process::encode({{"type", preview ? "preview" : "speak"}, {"id", id},
                                   {"text", std::move(text)}, {"options", std::move(options)}});
-    return {client, id, delivery, std::move(model), std::move(frame), preview, Clock::now(), {}};
+    return {client, id, delivery, std::move(selection), std::move(frame), preview, Clock::now(), {}};
 }
 
 std::string bytes(XSpeakString string, unsigned limit) {
@@ -209,6 +236,11 @@ void add_capability_defaults(Json& catalog, const Json& defaults) {
     catalog["default_radio_profile"] = option("radio_profile", "sera");
     catalog["default_language"] = option("language", "en");
     catalog["default_voice"] = option("voice", "default");
+    if (catalog.contains("default_model_ready")) {
+        const CatalogSelection speech({{"model", catalog.at("default_model")},
+                                       {"language", catalog.at("default_language")}, {"voice", catalog.at("default_voice")}});
+        catalog["default_speech_ready"] = catalog.at("default_model_ready") == true && speech.validate(catalog) == XSPEAK_OK;
+    }
     catalog["synthesis_defaults"] = {
         {"temperature", option("temperature", synthesis_defaults::temperature)},
         {"seed", option("seed", synthesis_defaults::seed)},
@@ -251,25 +283,30 @@ bool valid_text(const std::string& text) {
         text.find_first_not_of(" \r\n\t") != std::string::npos;
 }
 
-std::uint32_t validate_synthesis(const Json& catalog, const Json& options) {
-    const auto model_id = options.value("model", "phonon-40m-en");
-    const auto format = options.value("weight_format", "");
+}
+
+std::uint32_t CatalogSelection::validate(const Json& catalog) const {
     const auto& models = catalog.at("models");
-    const auto model = std::find_if(models.begin(), models.end(), [&](const Json& m) {
-        return m.value("id", "") == model_id && model_has_format(m, format);
+    const auto entry = std::find_if(models.begin(), models.end(), [&](const Json& m) {
+        return m.value("id", "") == model && model_has_format(m, format);
     });
-    if (model == models.end()) return XSPEAK_MODEL_UNAVAILABLE;
-    if (options.value("guidance", 1.) != 1. && !model->value("guidance", false)) return XSPEAK_INCOMPATIBLE;
-    const auto voice_id = options.value("voice", "default");
+    if (entry == models.end()) return XSPEAK_MODEL_UNAVAILABLE;
+    if (guidance != 1. && !entry->value("guidance", false)) return XSPEAK_INCOMPATIBLE;
     const auto& voices = catalog.at("voices");
-    const auto voice = std::find_if(voices.begin(), voices.end(), [&](const Json& v) { return v.value("voice_id", "") == voice_id; });
-    if (voice == voices.end() && voice_id != "default") return XSPEAK_INCOMPATIBLE;
-    const auto language = options.value("language", voice == voices.end() ? "en" : voice->value("language", "en"));
-    const auto& languages = model->at("languages");
-    if (std::find(languages.begin(), languages.end(), language) == languages.end() ||
-        (voice != voices.end() && voice->value("language", "") != language)) return XSPEAK_INCOMPATIBLE;
+    const auto found = std::find_if(voices.begin(), voices.end(), [&](const Json& v) { return v.value("voice_id", "") == voice; });
+    if (found == voices.end() && voice != "default") return XSPEAK_INCOMPATIBLE;
+    const auto spoken = language.value_or(found == voices.end() ? "en" : found->value("language", "en"));
+    const auto& languages = entry->at("languages");
+    if (std::find(languages.begin(), languages.end(), spoken) == languages.end() ||
+        (found != voices.end() && found->value("language", "") != spoken) ||
+        !language_has_voice(voices, spoken)) return XSPEAK_INCOMPATIBLE;
     return XSPEAK_OK;
 }
+
+bool language_has_voice(const Json& voices, const std::string& language) {
+    return language == "en" || std::any_of(voices.begin(), voices.end(), [&](const Json& voice) {
+        return voice.at("language") == language;
+    });
 }
 
 bool model_has_format(const Json& model, const std::string& format) {
@@ -300,7 +337,7 @@ struct Service::Impl {
     fs::path preferences;
     fs::path pending_path;
     std::shared_ptr<PreferenceWriter> writer;
-    std::string launch_root;
+    CatalogPtr launch_catalog;
     std::optional<std::chrono::milliseconds> idle_timeout;
     Json ui_strings;
     mutable std::mutex mutex;
@@ -310,7 +347,7 @@ struct Service::Impl {
     std::deque<Incident> incidents;
     Operation operation;
     std::uint64_t failure_epoch = 0;
-    Json catalog;
+    CatalogPtr catalog;
     Json profile;
     Json pending_profile;
     std::uint64_t profile_revision = 0;
@@ -345,6 +382,16 @@ struct Service::Impl {
     bool locale_changed = false;
     bool stopping = false;
     std::thread worker;
+
+    void confirm_catalog(std::string path, Json entries) {
+        // A secondary shares the primary snapshot only after its own handshake confirms both fields.
+        if (launch_catalog && launch_catalog->path == path && launch_catalog->entries == entries)
+            catalog = launch_catalog;
+        else if (!catalog || catalog->path != path || catalog->entries != entries)
+            catalog = std::make_shared<InstalledCatalog>(InstalledCatalog{path, std::move(entries)});
+        models.path = std::move(path);
+        ++catalog_revision;
+    }
 
     Json effective_profile() const;
     void journal_profile();
@@ -541,14 +588,21 @@ bool Service::Impl::dispatch_operation(Clock::time_point& deadline) {
         return engine.send({{"type", "preload"}, {"options", std::move(options)}});
     }
     if (jobs.empty() || events.size() >= max_events) return true;
-    operation = ActiveSynthesis{std::move(jobs.front()), synthesis_timeouts};
+    auto& next = jobs.front();
+    const auto status = launch_catalog && launch_catalog != catalog ? XSPEAK_MODEL_UNAVAILABLE : next.validate(catalog);
+    if (status != XSPEAK_OK) {
+        events.push_back(next.terminal(status));
+        jobs.pop_front();
+        return true;
+    }
+    operation = ActiveSynthesis{std::move(next), synthesis_timeouts};
     jobs.pop_front();
     auto& current = *synthesis();
     current.job.started = Clock::now();
     deadline = *current.job.started + (current.job.preview ? 30s : std::chrono::seconds(current.timeouts.first_audio_seconds));
     if (!current.job.preview) {
         preload_error.clear();
-        model_loading = loaded_model != current.job.model;
+        model_loading = loaded_model != current.job.selection.model;
     }
     return engine.send_frame(std::move(current.job.frame));
 }
@@ -643,8 +697,8 @@ void Service::Impl::run() {
                 locale_changed = false;
                 if (const auto path = profile.find("model_root"); path != profile.end() && path->is_string())
                     init["active_root"] = *path;
-                else if (!launch_root.empty())
-                    init["active_root"] = launch_root;
+                else if (launch_catalog)
+                    init["active_root"] = launch_catalog->path;
             }
             if (!engine.start() || !engine.send(init)) {
                 reset(XSPEAK_ENGINE_LOST, EngineFailure::Launch);
@@ -678,7 +732,7 @@ void Service::Impl::run() {
                 }
                 if (!current->offset) {
                     std::lock_guard lock(mutex);
-                    loaded_model = current->job.model;
+                    loaded_model = current->job.selection.model;
                     model_loading = false;
                     awaiting_first_synthesis = false;
                 }
@@ -710,11 +764,8 @@ void Service::Impl::run() {
                     const auto cache = message.find("cache_mib");
                     std::lock_guard lock(mutex);
                     if (mode != EngineMode::Enabled || park_requested) continue;
-                    if (!ready() || catalog != message["catalog"] || models.path != path) {
-                        catalog = message["catalog"];
-                        models.path = path;
-                        ++catalog_revision;
-                    }
+                    if (!ready() || !catalog || catalog->entries != message["catalog"] || models.path != path)
+                        confirm_catalog(path, message.at("catalog"));
                     models.error = std::move(root_error);
                     profile_retry_blocked = false;
                     if (journal == Journal::Failed) journal_profile();
@@ -781,9 +832,7 @@ void Service::Impl::run() {
                             loaded_model.clear();
                             preload_error.clear();
                             awaiting_first_synthesis = false;
-                            catalog = std::move(model_change->catalog);
-                            models.path = std::move(model_change->path);
-                            ++catalog_revision;
+                            confirm_catalog(std::move(model_change->path), std::move(model_change->catalog));
                         }
                         models.error = std::move(model_change->error);
                     }
@@ -878,10 +927,11 @@ std::uint32_t Service::submit(int client, std::string text, Json options, std::u
     std::lock_guard lock(impl_->mutex);
     if (!impl_->ready()) return XSPEAK_UNAVAILABLE;
     if (impl_->models.pending || impl_->jobs.size() >= 8 || impl_->events.size() >= max_events) return XSPEAK_BUSY;
-    const auto status = validate_synthesis(impl_->catalog, options);
+    const auto status = CatalogSelection(options).validate(impl_->catalog->entries);
     if (status != XSPEAK_OK) return status;
     auto job = encode_synthesis(client, impl_->next_id, std::move(text), std::move(options), delivery, preview);
     if (job.frame.empty()) return XSPEAK_BAD_REQUEST;
+    job.validated_catalog = impl_->catalog;
     id = impl_->next_id++;
     impl_->jobs.push_back(std::move(job));
     impl_->changed.notify_one();
@@ -893,16 +943,20 @@ std::uint32_t Service::validate_options(const Json& options, std::uint64_t* epoc
     if (epoch) *epoch = impl_->failure_epoch;
     if (!impl_->ready()) return XSPEAK_UNAVAILABLE;
     if (impl_->models.pending) return XSPEAK_BUSY;
-    return validate_synthesis(impl_->catalog, options);
+    return CatalogSelection(options).validate(impl_->catalog->entries);
 }
 
-std::uint32_t Service::enqueue(SynthesisJob&& job) {
-    std::lock_guard lock(impl_->mutex);
-    if (!impl_->ready()) return XSPEAK_UNAVAILABLE;
-    if (impl_->models.pending || impl_->jobs.size() >= 8 || impl_->events.size() >= max_events) return XSPEAK_BUSY;
+bool Service::enqueue(SynthesisJob&& job, const Service& primary, std::uint64_t primary_epoch) {
+    // Recovery can publish another catalog between the scheduler's decision and this handoff.
+    std::lock_guard primary_lock(primary.impl_->mutex);
+    std::unique_lock helper_lock(impl_->mutex, std::defer_lock);
+    if (this != &primary) helper_lock.lock();
+    if (primary.impl_->failure_epoch != primary_epoch || primary.impl_->catalog != job.validated_catalog ||
+        impl_->catalog != job.validated_catalog || !impl_->ready() || impl_->models.pending ||
+        impl_->jobs.size() >= 8 || impl_->events.size() >= max_events) return false;
     impl_->jobs.push_back(std::move(job));
     impl_->changed.notify_one();
-    return XSPEAK_OK;
+    return true;
 }
 
 std::uint32_t Service::cancel(int client, std::uint64_t id) {
@@ -958,7 +1012,14 @@ std::optional<Event> Service::take_event() {
     return event;
 }
 
-Json Service::catalog() const { std::lock_guard lock(impl_->mutex); return impl_->catalog; }
+CatalogPtr Service::catalog_snapshot() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->catalog;
+}
+Json Service::catalog() const {
+    const auto snapshot = catalog_snapshot();
+    return snapshot ? snapshot->entries : Json();
+}
 std::uint64_t Service::catalog_revision() const {
     std::lock_guard lock(impl_->mutex);
     return impl_->catalog_revision;
@@ -1015,9 +1076,9 @@ void Service::set_helper_settings(HelperSettings settings) {
     std::lock_guard lock(impl_->mutex);
     impl_->requested_helper = settings;
 }
-void Service::set_launch_root(std::string path) {
+void Service::set_launch_catalog(CatalogPtr catalog) {
     std::lock_guard lock(impl_->mutex);
-    impl_->launch_root = std::move(path);
+    impl_->launch_catalog = std::move(catalog);
 }
 void Service::set_synthesis_timeouts(SynthesisTimeouts timeouts) {
     std::lock_guard lock(impl_->mutex);
@@ -1099,6 +1160,7 @@ struct EnginePool::Impl {
     fs::path executable, root;
     Json ui_strings;
     std::unique_ptr<Service> secondary;
+    CatalogPtr secondary_launch_catalog;
     std::deque<SynthesisJob> queue;
     std::uint64_t primary_failure_epoch = 0;
     std::size_t next_source = 0;
@@ -1116,7 +1178,7 @@ struct EnginePool::Impl {
           helper(helper), requested_helper(helper), limit(limit), requested_limit(limit) {}
 
     bool needs_secondary(const SynthesisJob& job) const {
-        return job.secondary_only || job.model != policy.default_model;
+        return job.secondary_only || job.selection.model != policy.default_model;
     }
     unsigned active_count() const { return unsigned(active[0].has_value()) + unsigned(active[1].has_value()); }
 };
@@ -1135,7 +1197,7 @@ bool EnginePool::secondary_available(const EngineStatus& primary) const {
     if (primary.mode != EngineMode::Enabled || primary.restarting || !impl_->secondary ||
         !(impl_->policy.allow_secondary || impl_->limit == 2) || !impl_->secondary->ready()) return false;
     const auto folder = primary_.models_folder();
-    return !folder.pending && !folder.path.empty() && folder.path == impl_->secondary->models_folder().path;
+    return !folder.pending && impl_->secondary->catalog_snapshot() == primary_.catalog_snapshot();
 }
 
 std::uint32_t EnginePool::request(int client, XSpeakRequest& request, const Json& defaults) {
@@ -1144,13 +1206,14 @@ std::uint32_t EnginePool::request(int client, XSpeakRequest& request, const Json
 }
 
 EnginePool::Route EnginePool::route(const Json& options, bool preview) const {
-    const bool alternate = options.at("model") != impl_->policy.default_model;
+    const auto& model = options.at("model").get_ref<const std::string&>();
+    const bool alternate = model != impl_->policy.default_model;
     std::uint64_t epoch;
     auto status = primary_.validate_options(options, &epoch);
     const bool fallback = status == XSPEAK_UNAVAILABLE;
     if (fallback && (!secondary_available(primary_.engine_status()) || (!alternate && (impl_->limit != 2 || preview))))
         return {XSPEAK_UNAVAILABLE, false, epoch};
-    if (alternate && !impl_->policy.allow_secondary) return {XSPEAK_MODEL_UNAVAILABLE, false, epoch};
+    if (!impl_->policy.permits(model)) return {XSPEAK_MODEL_UNAVAILABLE, false, epoch};
     if (fallback) status = impl_->secondary->validate_options(options);
     return {status, fallback, epoch};
 }
@@ -1260,6 +1323,11 @@ void EnginePool::dispatch() {
             apply_engine_settings();
     }
 
+    const auto catalog = primary_.catalog_snapshot();
+    if (!catalog) return;
+    if (impl_->secondary && !impl_->active[1] && impl_->secondary_launch_catalog != catalog)
+        park_secondary();
+
     bool secondary_needed = false;
     auto& jobs = impl_->queue;
     for (auto job = jobs.begin(); job != jobs.end() && impl_->active_count() < impl_->limit;) {
@@ -1271,34 +1339,21 @@ void EnginePool::dispatch() {
         }
         const auto lane = other_model || (impl_->active[0] && !job->preview) ? 1u : 0u;
         if (impl_->active[lane]) { ++job; continue; }
-        if (lane == 1) {
+        auto status = impl_->policy.permits(job->selection.model) ? job->validate(catalog) : XSPEAK_MODEL_UNAVAILABLE;
+        if (lane == 1 && status == XSPEAK_OK) {
             secondary_needed = true;
-            if (!impl_->secondary) {
-                impl_->secondary = std::make_unique<Service>(impl_->executable, impl_->root, fs::path{},
-                    Service::default_idle_timeout, impl_->ui_strings, EngineMode::Suspended, impl_->helper);
-                impl_->secondary->set_synthesis_timeouts(impl_->timeouts);
-            }
-            auto& secondary = *impl_->secondary;
-            secondary.set_idle_timeout(std::nullopt);
-            const auto status = secondary.engine_status();
-            if (status.mode != EngineMode::Enabled) {
-                secondary.set_launch_root(primary_.models_folder().path);
-                secondary.set_engine_mode(EngineMode::Enabled);
-                ++job;
-                continue;
-            }
-            if (!status.ready) {
-                if (status.failure == EngineFailure::None) { ++job; continue; }
-                impl_->events.push_back(job->terminal(XSPEAK_ENGINE_LOST));
-                job = jobs.erase(job);
-                continue;
-            }
+            status = prepare_secondary(catalog);
+            if (status == XSPEAK_BUSY) { ++job; continue; }
+        }
+        if (status != XSPEAK_OK) {
+            impl_->events.push_back(job->terminal(status));
+            job = jobs.erase(job);
+            continue;
         }
         auto& service = lane == 0 ? primary_ : *impl_->secondary;
         if (lane == 0) primary_.set_idle_timeout(std::nullopt);
         const Impl::Assignment assignment{job->client, job->id};
-        const auto status = service.enqueue(std::move(*job));
-        if (status == XSPEAK_BUSY || status == XSPEAK_UNAVAILABLE) { ++job; continue; }
+        if (!service.enqueue(std::move(*job), primary_, epoch)) { ++job; continue; }
         impl_->active[lane] = assignment;
         job = jobs.erase(job);
     }
@@ -1308,7 +1363,7 @@ void EnginePool::dispatch() {
     if (impl_->secondary && !impl_->active[1]) {
         const auto model = impl_->secondary->model_status();
         const auto can_reuse = [&](const SynthesisJob& job) {
-            return job.model == model.loaded_model &&
+            return job.selection.model == model.loaded_model &&
                 (impl_->needs_secondary(job) || (impl_->limit == 2 && !job.preview));
         };
         if (jobs.empty() && model.state == ModelState::Unloaded) park_secondary();
@@ -1324,6 +1379,11 @@ Json EnginePool::catalog() const {
     if (!catalog.is_object()) return catalog;
     for (auto& model : catalog.at("models")) {
         const bool available = model_has_format(model, impl_->policy.weight_format);
+        model["available_languages"] = Json::array();
+        if (available)
+            for (const auto& language : model.at("languages"))
+                if (language_has_voice(catalog.at("voices"), language.get_ref<const std::string&>()))
+                    model["available_languages"].push_back(language);
         model["available"] = available;
         model["format"] = available ? impl_->policy.weight_format : "";
     }
@@ -1375,6 +1435,25 @@ void EnginePool::apply_engine_settings() {
     impl_->limit = impl_->requested_limit;
     primary_.set_helper_settings(impl_->helper);
     if (impl_->secondary) impl_->secondary->set_helper_settings(impl_->helper);
+}
+
+std::uint32_t EnginePool::prepare_secondary(const CatalogPtr& catalog) {
+    if (!impl_->secondary) {
+        impl_->secondary = std::make_unique<Service>(impl_->executable, impl_->root, fs::path{},
+            Service::default_idle_timeout, impl_->ui_strings, EngineMode::Suspended, impl_->helper);
+        impl_->secondary->set_synthesis_timeouts(impl_->timeouts);
+    }
+    auto& secondary = *impl_->secondary;
+    secondary.set_idle_timeout(std::nullopt);
+    const auto status = secondary.engine_status();
+    if (status.mode != EngineMode::Enabled) {
+        secondary.set_launch_catalog(catalog);
+        impl_->secondary_launch_catalog = catalog;
+        secondary.set_engine_mode(EngineMode::Enabled);
+        return XSPEAK_BUSY;
+    }
+    if (!status.ready) return status.failure == EngineFailure::None ? XSPEAK_BUSY : XSPEAK_ENGINE_LOST;
+    return secondary.catalog_snapshot() == catalog ? XSPEAK_OK : XSPEAK_MODEL_UNAVAILABLE;
 }
 
 void EnginePool::park_secondary() {
@@ -1432,6 +1511,10 @@ void EnginePool::set_idle_timeout(std::optional<std::chrono::milliseconds> timeo
 }
 
 void EnginePool::set_model_policy(ModelPolicy policy) {
+    // Settle requests bound to the previous primary before adopting recovered defaults.
+    std::uint64_t epoch;
+    primary_.engine_status(&epoch);
+    account_primary_failure(epoch);
     const bool format_changed = policy.weight_format != impl_->policy.weight_format;
     if (format_changed ||
         policy.default_model != impl_->policy.default_model ||

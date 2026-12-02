@@ -406,9 +406,9 @@ std::optional<std::uint64_t> Process::resident_bytes() const {
     return std::nullopt;
 }
 
-void Process::stop() {
+void Process::stop(bool graceful) {
     auto& state = *impl_;
-    if (!failed() && state.writer.joinable()) {
+    if (graceful && !failed() && state.writer.joinable()) {
         send({{"type", "shutdown"}});
 #ifdef _WIN32
         if (state.child) WaitForSingleObject(state.child, 75);
@@ -417,6 +417,9 @@ void Process::stop() {
 #endif
     }
     state.stop_threads();
+#ifdef _WIN32
+    if (!graceful && state.child) TerminateProcess(state.child, 1);
+#endif
     state.terminate();
     if (state.writer.joinable()) state.writer.join();
     if (state.reader.joinable()) state.reader.join();

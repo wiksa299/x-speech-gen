@@ -61,20 +61,22 @@ class PackagingChecks(TestCase):
             helper = root / binaries[2]
             helper.write_bytes(f"XSPEAK_BUILD_ID:{build_id}:end".encode("ascii"))
 
-            def write_manifest():
+            def write_manifest(version):
                 digests = {role: sha256((root / filename).read_bytes()).hexdigest()
                            for role, filename in zip(("provider", "diagnostic", "engine"), binaries)}
-                (root / "build-manifest.json").write_text(json.dumps({"build_id": build_id, "sha256": digests}),
+                (root / "build-manifest.json").write_text(json.dumps({"version": version, "build_id": build_id, "sha256": digests}),
                                                           encoding="utf-8")
 
-            write_manifest()
-            verify_build(root, binaries)
+            write_manifest("0.2.0")
+            verify_build(root, binaries, "0.2.0")
+            with self.assertRaisesRegex(ValueError, "does not match release"):
+                verify_build(root, binaries, "0.3.0")
             helper.write_bytes(f"XSPEAK_BUILD_ID:{'2' * 64}:end".encode("ascii"))
             with self.assertRaisesRegex(ValueError, "differs from the CMake install"):
-                verify_build(root, binaries)
-            write_manifest()
+                verify_build(root, binaries, "0.2.0")
+            write_manifest("0.2.0")
             with self.assertRaisesRegex(ValueError, "built from different sources"):
-                verify_build(root, binaries)
+                verify_build(root, binaries, "0.2.0")
 
     def test_concurrent_downloads_of_one_asset(self):
         data = b"synthetic model contents"

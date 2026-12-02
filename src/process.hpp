@@ -40,7 +40,7 @@ public:
     ProcessInput receive();
     bool failed() const;
     std::optional<std::uint64_t> resident_bytes() const;
-    void stop();
+    void stop(bool graceful = true);
 
 private:
     struct Impl;

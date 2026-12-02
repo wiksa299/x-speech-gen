@@ -100,6 +100,7 @@ struct SynthesisTimeouts {
 };
 
 struct SynthesisJob;
+struct InstalledCatalog;
 class PreferenceWriter;
 
 class Service {
@@ -128,7 +129,6 @@ public:
     bool restart_engine();
     bool set_engine_mode(EngineMode mode);
     void set_helper_settings(HelperSettings settings);
-    void set_launch_root(std::string path);
     void set_synthesis_timeouts(SynthesisTimeouts timeouts);
     std::vector<Incident> recent_incidents() const;
     void set_idle_timeout(std::optional<std::chrono::milliseconds> timeout);
@@ -145,11 +145,14 @@ private:
     friend class EnginePool;
     std::optional<Event> take_event();
     std::uint32_t validate_options(const Json& options, std::uint64_t* epoch = nullptr) const;
-    std::uint32_t enqueue(SynthesisJob&& job);
+    std::shared_ptr<const InstalledCatalog> catalog_snapshot() const;
+    void set_launch_catalog(std::shared_ptr<const InstalledCatalog> catalog);
+    bool enqueue(SynthesisJob&& job, const Service& primary, std::uint64_t primary_epoch);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 
+bool language_has_voice(const Json& voices, const std::string& language);
 bool model_has_format(const Json& model, const std::string& format);
 
 struct ModelPolicy {
@@ -157,6 +160,8 @@ struct ModelPolicy {
     std::string weight_format = "q8";
     bool allow_secondary = false;
     std::optional<std::chrono::milliseconds> secondary_idle = std::chrono::milliseconds(0);
+
+    bool permits(const std::string& model) const { return allow_secondary || model == default_model; }
 };
 
 // The provider calls this scheduler on the XPLM thread. Each Service owns its
@@ -217,6 +222,7 @@ private:
     void account_primary_failure(std::uint64_t epoch);
     void dispatch();
     void apply_engine_settings();
+    std::uint32_t prepare_secondary(const std::shared_ptr<const InstalledCatalog>& catalog);
     void park_secondary();
 };
 }

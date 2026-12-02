@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -61,6 +62,19 @@ std::vector<FontFace> cjk_fonts(const std::string& code) {
 }
 }
 
+float push_compact_control_style() {
+    const float font_size = ImGui::GetFontSize();
+    const float height = std::max(16.f, font_size);
+    const auto& style = ImGui::GetStyle();
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {style.FramePadding.x, (height - font_size) * 0.5f});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, {compact_control_label_gap, style.ItemInnerSpacing.y});
+    return height;
+}
+
+void pop_compact_control_style() {
+    ImGui::PopStyleVar(2);
+}
+
 Window::Window(std::function<void()> draw, int width, int height, const std::filesystem::path& fallback_font,
                bool section_headings, int minimum_width)
     : draw_content_(std::move(draw)), base_font_(fallback_font), section_headings_(section_headings) {
@@ -77,12 +91,8 @@ Window::Window(std::function<void()> draw, int width, int height, const std::fil
         platform.Platform_ClipboardUserData = this;
         platform.Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
             auto& window = *static_cast<Window*>(ImGui::GetPlatformIO().Platform_ClipboardUserData);
-            if (window.clipboard_copy_.valid()) {
-                window.show_clipboard_error("clipboard.copy_failed");
-                return;
-            }
             try {
-                window.clipboard_copy_ = std::async(std::launch::async, copy_clipboard_text, std::string(text)).share();
+                window.copy_text(text, true);
             } catch (const std::exception&) {
                 window.show_clipboard_error("clipboard.copy_failed");
             }
@@ -164,6 +174,9 @@ void Window::build_fonts() {
 }
 
 void Window::load_locale(Locale& locale, const fs::path& root, int selection) {
+#ifdef _WIN32
+    clipboard_helper_ = root / "bin/xspeak-engine.exe";
+#endif
     locale.load(root, selection);
     locale_ = &locale;
     Context context(imgui_);
@@ -301,15 +314,24 @@ void Window::show_clipboard_error(const char* key) {
     clipboard_notice_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(4);
 }
 
+std::shared_future<bool> Window::copy_text(std::string text, bool notify) {
+    if (clipboard_copy_.valid() || clipboard_read_.valid())
+        throw std::runtime_error("Clipboard operation in progress");
+    clipboard_copy_ = std::async(std::launch::async, copy_clipboard_text, clipboard_helper_,
+        std::cref(clipboard_stopping_), std::move(text)).share();
+    clipboard_copy_notify_ = notify;
+    return clipboard_copy_;
+}
+
 void Window::start_paste() {
     if (clipboard_read_.valid() || paste_field_) return;
     const auto field = ImGui::GetActiveID();
     if (!ImGui::GetInputTextState(field)) return;
     try {
         // A paste immediately after a copy must wait for that copy to reach the system clipboard.
-        clipboard_read_ = std::async(std::launch::async, [copy = clipboard_copy_]() -> std::optional<std::string> {
+        clipboard_read_ = std::async(std::launch::async, [copy = clipboard_copy_, helper = clipboard_helper_, stop = &clipboard_stopping_]() -> std::optional<std::string> {
             if (copy.valid() && !copy.get()) return std::nullopt;
-            return paste_clipboard_text();
+            return paste_clipboard_text(helper, *stop);
         });
         paste_field_ = field;
     } catch (const std::exception&) {
@@ -324,7 +346,7 @@ void Window::poll_clipboard() {
         try { copied = clipboard_copy_.get(); }
         catch (const std::exception&) {}
         clipboard_copy_ = {};
-        if (!copied) show_clipboard_error("clipboard.copy_failed");
+        if (!copied && clipboard_copy_notify_) show_clipboard_error("clipboard.copy_failed");
     }
     if (!clipboard_read_.valid() || clipboard_read_.wait_for(0s) != std::future_status::ready) return;
 
@@ -358,6 +380,9 @@ void Window::draw_clipboard_notice() {
 }
 
 Window::~Window() {
+    clipboard_stopping_.store(true, std::memory_order_relaxed);
+    if (clipboard_read_.valid()) clipboard_read_.wait();
+    if (clipboard_copy_.valid()) clipboard_copy_.wait();
     if (window_) { hide(); XPLMDestroyWindow(window_); }
     if (texture_) XPLMDestroyTexture(texture_);
     if (imgui_) ImGui::DestroyContext(imgui_);
@@ -365,12 +390,15 @@ Window::~Window() {
 
 bool Window::visible() const { return window_ && XPLMGetWindowIsVisible(window_); }
 
-void Window::section_heading(const char* text) const {
+void Window::section_heading(const char* text, bool field_label) const {
+    if (field_label)
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {ImGui::GetStyle().ItemSpacing.x, field_label_gap});
     ImGui::PushFont(heading_font_);
     ImGui::PushStyleColor(ImGuiCol_Text, {0.50f, 0.74f, 1.0f, 1.0f});
     ImGui::TextWrapped("%s", text);
     ImGui::PopStyleColor();
     ImGui::PopFont();
+    if (field_label) ImGui::PopStyleVar();
 }
 
 void Window::show(const char* title) {

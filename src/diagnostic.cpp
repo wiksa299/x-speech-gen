@@ -37,7 +37,9 @@ void stop() {
 }
 void draw() {
     window->edit_text(ui.label("diagnostic.text"), text, 110);
+    xspeak::push_compact_control_style();
     ImGui::Checkbox(ui.label("activity.stream"), &stream);
+    xspeak::pop_compact_control_style();
     const char* profiles[] = {ui.text("diagnostic.use_provider"), ui.text("radio.sera"), ui.text("radio.faa")};
     ImGui::Combo(ui.label("diagnostic.profile"), &radio_profile, profiles, IM_ARRAYSIZE(profiles));
     ImGui::BeginDisabled(pending != 0);

@@ -10,6 +10,7 @@
 #include <future>
 #include <optional>
 #include <set>
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -17,6 +18,11 @@
 namespace xspeak {
 
 class Locale;
+
+inline constexpr float field_label_gap = 8.f;
+inline constexpr float compact_control_label_gap = 8.f;
+float push_compact_control_style();
+void pop_compact_control_style();
 
 class Window {
 public:
@@ -31,9 +37,10 @@ public:
     void set_title(const char* title);
     void hide();
     void load_locale(Locale& locale, const std::filesystem::path& root, int selection);
+    std::shared_future<bool> copy_text(std::string text, bool notify = false);
     void include_glyphs(std::string_view text);
     bool edit_text(const char* label, std::string& value, float height = 0, const char* hint = nullptr);
-    void section_heading(const char* text) const;
+    void section_heading(const char* text, bool field_label = false) const;
     bool visible() const;
     bool pointer_pressed() const { return mouse_down_; }
 
@@ -69,7 +76,10 @@ private:
     XPLMWindowID window_ = nullptr;
     ImGuiContext* imgui_ = nullptr;
     ImFont* heading_font_ = nullptr;
+    std::filesystem::path clipboard_helper_;
+    std::atomic_bool clipboard_stopping_{false};
     std::shared_future<bool> clipboard_copy_;
+    bool clipboard_copy_notify_ = false;
     std::future<std::optional<std::string>> clipboard_read_;
     std::optional<std::string> paste_text_;
     ImGuiID paste_field_ = 0;

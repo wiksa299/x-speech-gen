@@ -15,13 +15,13 @@ void require(bool condition, const char* message) {
     if (!condition) { std::cerr << message << '\n'; std::exit(1); }
 }
 
-void write_oversized_catalog(const fs::path& root) {
-    fs::create_directory(root / "voices");
+void write_oversized_catalog(const fs::path& root, const fs::path& voice) {
+    fs::create_directories(root / "voices");
     std::ofstream catalog(root / "voices.jsonl");
     for (unsigned index = 0; index < 220; ++index) {
         const auto id = "large-" + std::to_string(index);
         const auto filename = "voices/" + id + ".safetensors";
-        std::ofstream(root / filename) << "placeholder";
+        fs::copy_file(voice, root / filename, fs::copy_options::overwrite_existing);
         catalog << Json{{"voice_id", id}, {"filename", filename}, {"language", "en"},
                         {"locale", "en"}, {"name", std::string(120, '\x01')}} << '\n';
     }
@@ -54,11 +54,11 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
     }
     const auto oversized = scratch / "oversized";
     const auto model = oversized / "models/phonon-31m-en";
-    fs::create_directories(model);
-    for (const auto* file : {"model.q8.gguf", "model.safetensors", "config.json", "tokenizer.json",
-                            "default-voice.safetensors"})
-        std::ofstream(model / file) << "placeholder";
-    write_oversized_catalog(oversized);
+    const auto asset_model = model_assets / "models/phonon-31m-en";
+    fs::create_directories(model.parent_path());
+    fs::copy(asset_model, model, fs::copy_options::recursive);
+    const auto voice = asset_model / "default-voice.safetensors";
+    write_oversized_catalog(oversized, voice);
     {
         Service service(engine, oversized);
         wait_for([&] { return service.ready(); }, "Oversized initial catalog blocked the handshake");
@@ -87,6 +87,26 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
         require(service.models_folder().path == model_assets.u8string() && !service.models_folder().error.empty() &&
             service.catalog_revision() == before_rejection && service.catalog() == original_catalog,
             "Oversized custom catalog replaced a working folder");
+        const auto corrupt = scratch / "truncated";
+        const auto bad_model = corrupt / "models/phonon-31m-en";
+        fs::create_directories(bad_model);
+        for (const auto* name : {"config.json", "tokenizer.json", "default-voice.safetensors"})
+            fs::copy_file(asset_model / name, bad_model / name);
+        const auto weights = bad_model / "model.q8.gguf";
+        {
+            std::ifstream input(asset_model / weights.filename(), std::ios::binary);
+            std::string prefix(64 * 1024, '\0');
+            input.read(prefix.data(), prefix.size());
+            std::ofstream(weights, std::ios::binary).write(prefix.data(), input.gcount());
+        }
+        change(ModelsAction::Apply, corrupt);
+        require(service.catalog() == original_catalog && service.models_folder().path == model_assets.u8string() &&
+            service.models_folder().error.find("model.q8.gguf") != std::string::npos,
+            "Truncated weights replaced a working folder or lacked a file-specific error");
+        std::ifstream saved(preferences);
+        require(Json::parse(saved).at("model_root") == model_assets.u8string(), "Truncated weights changed the saved folder");
+        saved.close();
+
         const auto previous = service.catalog_revision();
         change(ModelsAction::Rescan);
         require(service.catalog_revision() > previous, "Rescan did not refresh the catalog");
@@ -147,7 +167,7 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
         wait_for([&] { return service.ready(); }, "Rescan fixture did not start");
         const auto original_catalog = service.catalog();
         const auto before_rescan = service.catalog_revision();
-        write_oversized_catalog(oversized);
+        write_oversized_catalog(oversized, voice);
         require(service.configure_models(ModelsAction::Rescan) == XSPEAK_OK, "Rescan probe was rejected");
         wait_for([&] { return !service.models_folder().pending; }, "Oversized rescan did not finish");
         require(!service.models_folder().error.empty() && service.catalog() == original_catalog &&

@@ -77,9 +77,6 @@ fn inline_values(text: &str, lang: Lang, profile: RadioProfile) -> Result<Vec<Re
             let Some((name, value)) = body[..body_end].split_once(':') else {
                 continue;
             };
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
-                continue;
-            }
             ensure!(
                 body.as_bytes().get(body_end) == Some(&b'}'),
                 crate::locale::format_message("error.tag_unclosed", &[("tag", name)])
@@ -352,11 +349,18 @@ mod tests {
             "{unknown:1}",
             "{spell:*}",
             "{heading:150",
+            "{HEADING:150}",
+            "{flight-level:150}",
+            "{:150}",
             "{wind:230/12G}",
         ] {
             assert!(prepare_tag(input).is_err(), "{input}");
         }
         assert_eq!(prepare_tag("{{heading:150}}").unwrap(), "{heading:150}");
+        assert_eq!(
+            prepare_tag("{{flight-level:150}}").unwrap(),
+            "{flight-level:150}"
+        );
         let rules = serde_json::from_str::<Vec<Rule>>(
             r#"[{"expression":"heading {heading:150}","spoken":"wrong"}]"#,
         )

@@ -1,4 +1,4 @@
-#include "service.hpp"
+#include "speech_profile.hpp"
 #include "folder_picker.hpp"
 #include "preference_writer.hpp"
 
@@ -14,6 +14,7 @@
 #include <thread>
 
 #ifdef _WIN32
+#include "clipboard.hpp"
 #include <fcntl.h>
 #include <io.h>
 #endif
@@ -65,7 +66,7 @@ void helper(const fs::path& root) {
     const auto model = [](const char* id) {
         return Json{{"id", id}, {"available", true}, {"format", "q8"}, {"languages", Json::array({"en"})}};
     };
-    const Json catalog{{"models", Json::array({model("phonon-31m-en"), model("phonon-40m-en")})},
+    Json catalog{{"models", Json::array({model("phonon-31m-en"), model("phonon-40m-en")})},
                        {"voices", Json::array()}};
     bool spoken = false, primary = false;
     std::array<unsigned char, 4> header{};
@@ -84,12 +85,40 @@ void helper(const fs::path& root) {
             reply({{"type", "folder_pick"}, {"path", (root / "new-models").u8string()}});
             return;
         }
+#ifdef _WIN32
+        if (type == "clipboard") {
+            require(message.at("protocol") == 1, "Clipboard helper used the wrong protocol");
+            if (mode == "clipboard-stalled") {
+                std::ofstream(root / "clipboard-started") << "1";
+                std::this_thread::sleep_for(8s);
+            } else {
+                if (!message.contains("text")) {
+                    reply({{"type", "clipboard"}, {"text", "first "}});
+                    reply({{"type", "clipboard"}, {"text", "second"}});
+                }
+                reply({{"type", "clipboard"}, {"ok", true}});
+            }
+            return;
+        }
+#endif
         if (type == "init") {
             require(!message.contains("preferences"), "Helper was given a preferences file");
             primary = !message.contains("active_root");
             active_root = message.value("active_root", message.at("root").get<std::string>());
             if (mode == "independent" && primary && fs::exists(root / "primary-stopped"))
                 wait_for([&] { return fs::exists(root / "recover-primary"); }, "Primary left offline for the test", 18s);
+            if (mode == "catalog-path" || mode == "catalog-content") {
+                if (primary && fs::exists(root / "primary-stopped"))
+                    wait_for([&] { return fs::exists(root / "recover-primary"); }, "Recovery not released");
+                if (primary && mode == "catalog-path" && fs::exists(root / "recover-primary"))
+                    active_root = (root / "B").u8string();
+                if (mode == "catalog-content" && fs::exists(root / "recover-primary"))
+                    catalog["models"].at(0)["available"] = false;
+            }
+            if (mode == "voice-availability") {
+                catalog["models"].at(1)["languages"] = {"en", "fr", "es"};
+                catalog["voices"].push_back({{"voice_id", "spanish"}, {"language", "es"}});
+            }
             reply({{"type", "ready"}, {"protocol", mode == "old-protocol" ? 4 : 1},
                    {"model_root", active_root}, {"catalog", catalog}});
             if (mode == "write-closed" && first) {
@@ -131,11 +160,19 @@ void helper(const fs::path& root) {
                 if (mode == "truncated") std::cout << bytes(32, 4) << "J{" << std::flush;
                 return;
             }
-            if (mode == "independent" && primary && message.at("text") == "Fail.") {
+            if (primary && message.at("text") == "Fail.") {
                 std::ofstream(root / "primary-stopped") << "1";
                 return;
             }
-            if (mode == "reported-limit" || mode == "independent") {
+            if (mode == "catalog-path" || mode == "catalog-content") {
+                if (message.at("text") == "Hold.") {
+                    std::ofstream(root / "secondary-active") << "1";
+                    wait_for([&] { return fs::exists(root / "finish-active"); }, "Secondary not released");
+                } else {
+                    std::ofstream(root / "secondary-used") << active_root;
+                }
+            }
+            if (mode == "reported-limit" || mode == "independent" || mode == "catalog-path" || mode == "catalog-content") {
                 send("P" + id + bytes(0, 8) + std::string(1920 * 4, '\0'));
                 reply({{"type", "done"}, {"id", message.at("id")},
                        {"status", mode == "reported-limit" ? "output_limit" : "ok"},
@@ -196,6 +233,22 @@ void check_saved(Fixture& fixture, Service& service) {
     require(service.profile() == faa && service.preferences_error().empty(),
         "Service did not acknowledge the recovered profile");
 }
+
+#ifdef _WIN32
+void check_clipboard_process(const fs::path& binary) {
+    std::atomic_bool stop{false};
+    Fixture clipboard(binary, "clipboard");
+    require(copy_clipboard_text(clipboard.engine, stop, "Copied text"), "Clipboard copy failed");
+    require(paste_clipboard_text(clipboard.engine, stop) == "first second", "Clipboard reply lost a text block");
+
+    Fixture stalled(binary, "clipboard-stalled");
+    auto paste = std::async(std::launch::async, [&] { return paste_clipboard_text(stalled.engine, stop); });
+    wait_for([&] { return fs::exists(stalled.root / "clipboard-started"); }, "Clipboard process did not start");
+    stop.store(true, std::memory_order_relaxed);
+    require(paste.wait_for(500ms) == std::future_status::ready && !paste.get(),
+        "Cancelling paste waited for the blocked clipboard process");
+}
+#endif
 
 void check_profile_replay(const fs::path& binary) {
     Fixture fixture(binary, "close");
@@ -521,6 +574,27 @@ Json public_catalog(EnginePool& pool, const Json& defaults = Json::object()) {
     return Json::parse(bytes.c_str());
 }
 
+void check_voice_availability(const fs::path& binary) {
+    Fixture fixture(binary, "voice-availability");
+    EnginePool pool(fixture.engine, fixture.root, fixture.prefs, Json::object(), EngineMode::Enabled, {1}, 1);
+    wait_for([&] { return pool.ready(); }, "Voice fixture did not start");
+    auto speak = XSpeakRequest{};
+    speak.version = XSPEAK_ABI_VERSION;
+    speak.struct_size = sizeof(speak);
+    speak.operation = XSPEAK_SPEAK;
+    speak.text = {"Test.", 5};
+    speak.language = {"fr", 2};
+    require(pool.request(3, speak, Json::object()) == XSPEAK_INCOMPATIBLE && speak.request_id == 0,
+        "An unavailable language was admitted");
+    const auto capabilities = public_catalog(pool, {{"language", "fr"}});
+    require(capabilities.at("default_model_ready") == true && capabilities.at("default_speech_ready") == false &&
+        capabilities.at("models").at(1).at("available_languages") == Json::array({"en", "es"}),
+        "Capabilities did not distinguish installed voices");
+    speak.language = {"es", 2};
+    require(pool.request(3, speak, Json::object()) == XSPEAK_OK && speak.request_id != 0,
+        "An installed language was rejected");
+}
+
 void check_independent_routing(const fs::path& binary) {
     Fixture fixture(binary, "independent");
     std::ofstream(fixture.root / "continue") << "1";
@@ -535,6 +609,9 @@ void check_independent_routing(const fs::path& binary) {
     require(catalog.at("default_radio_profile") == "faa" && catalog.at("default_language") == "es" &&
         catalog.at("default_voice") == "selected" && catalog.at("default_model_ready") == true,
         "Capabilities did not report the current provider defaults");
+    require(catalog.at("default_speech_ready") == false &&
+        catalog.at("models").at(0).at("available_languages") == Json::array({"en"}),
+        "Capabilities advertised a default language without an installed voice");
     require(catalog.at("synthesis_defaults") == Json{{"temperature", 0.5}, {"seed", 123u}, {"guidance", 1.0},
         {"duration_delta", -0.25}, {"max_tokens_per_chunk", 80}, {"gain_db", -6}},
         "Capabilities did not report all synthesis defaults");
@@ -579,6 +656,81 @@ void check_independent_routing(const fs::path& binary) {
     require(!pool.ready() && terminals.at(fallback) == XSPEAK_OK, "Primary recovery was required by the new auxiliary request");
     std::ofstream(fixture.root / "recover-primary") << "1";
     wait_for([&] { return pool.ready(); }, "Primary fixture did not recover");
+}
+
+void check_speech_profile_recovery() {
+    const auto model = [](const char* id, const Json& languages) {
+        return Json{{"id", id}, {"available", true}, {"format", "q8"}, {"languages", languages}};
+    };
+    const Json english{{"voice_id", "english"}, {"language", "en"}};
+    const Json french{{"voice_id", "french"}, {"language", "fr"}};
+    const Json fallback{{"models", {model("phonon-31m-en", {"en"})}}, {"voices", {english}}};
+    auto full = fallback;
+    full["models"].push_back(model("phonon-40m-multilingual", {"en", "fr"}));
+    full["voices"].push_back(french);
+
+    SpeechProfile speech;
+    speech.preferred = {"phonon-40m-multilingual", "fr", "french"};
+    speech.refresh(fallback, "q8");
+    require(speech.current.model == "phonon-31m-en" && speech.current.language == "en" &&
+        speech.current.voice == "default", "A partial catalog did not select compatible defaults");
+    speech.refresh(full, "q8");
+    require(speech.current.values() == speech.preferred.values() && speech.current.voice == "french",
+        "Restored catalog did not recover the selected voice");
+    auto missing_voice = full;
+    missing_voice["voices"] = {english};
+    speech.refresh(missing_voice, "q8");
+    require(speech.current.model == speech.preferred.model && speech.current.language == "en" &&
+        speech.current.voice == "default", "A language with no installed voice did not fall back to English");
+    speech.refresh(full, "q8");
+    require(speech.current.voice == "french", "A temporarily missing voice was forgotten");
+    speech.refresh(fallback, "q8");
+    speech.current.voice = "english";
+    require(speech.confirm(), "Explicit voice selection during fallback was ignored");
+    speech.refresh(full, "q8");
+    require(speech.current.model == "phonon-31m-en" && speech.current.language == "en" &&
+        speech.current.voice == "english", "Reconnection undid the explicit voice change");
+}
+
+void check_catalog_recovery(const fs::path& binary, bool same_path) {
+    Fixture fixture(binary, same_path ? "catalog-content" : "catalog-path");
+    std::ofstream(fixture.root / "continue") << "1";
+    EnginePool pool(fixture.engine, fixture.root, fixture.prefs, Json::object(), EngineMode::Enabled, {1}, 2);
+    pool.set_model_policy({"phonon-40m-en", "q8", true, std::nullopt});
+    wait_for([&] { return pool.ready(); }, "Primary did not start");
+    std::map<std::uint64_t, unsigned> terminals;
+    const auto drain = [&] {
+        for (const auto& event : pool.drain())
+            if (event.kind == XSPEAK_DONE)
+                require(terminals.emplace(event.id, event.status).second, "Duplicate recovery result");
+    };
+    const auto submit = [&](const char* text, const Json& settings) {
+        std::uint64_t id = 0;
+        require(pool.submit(3, text, settings, XSPEAK_STREAM, id) == XSPEAK_OK, "Recovery request rejected");
+        return id;
+    };
+    const auto active = submit("Hold.", options);
+    wait_for([&] { drain(); return fs::exists(fixture.root / "secondary-active"); }, "No active secondary");
+    const auto queued = submit("Next.", options);
+    const auto failed = submit("Fail.", Json::object());
+    wait_for([&] { drain(); return terminals.count(failed); }, "Primary did not fail");
+    std::ofstream(fixture.root / "recover-primary") << "1";
+    wait_for([&] { drain(); return pool.ready(); }, "Primary did not recover");
+    std::ofstream(fixture.root / "finish-active") << "1";
+    wait_for([&] { drain(); return terminals.size() == 3; }, "Recovery did not complete queued work");
+    require(terminals.at(active) == XSPEAK_OK && terminals.at(failed) == XSPEAK_ENGINE_LOST,
+        "Recovery interrupted the active secondary or hid the primary failure");
+    const auto probe = fixture.root / "secondary-used";
+    if (same_path) {
+        require(terminals.at(queued) == XSPEAK_MODEL_UNAVAILABLE && !fs::exists(probe),
+            "A removed model was sent to the old secondary");
+    } else {
+        std::ifstream file(probe);
+        std::string path;
+        std::getline(file, path);
+        require(terminals.at(queued) == XSPEAK_OK && path == (fixture.root / "B").u8string(),
+            "Queued work used the old model folder");
+    }
 }
 
 void check_default_fallback(const fs::path& binary) {
@@ -662,6 +814,9 @@ int main(int argc, char** argv) {
             helper(binary.parent_path());
             return 0;
         }
+#ifdef _WIN32
+        check_clipboard_process(binary);
+#endif
         check_profile_replay(binary);
         check_close(binary);
         check_preferences_while_busy(binary);
@@ -682,7 +837,11 @@ int main(int argc, char** argv) {
         check_closed_input(binary);
         check_protocol(binary);
         check_independent_routing(binary);
+        check_voice_availability(binary);
         check_default_fallback(binary);
+        check_speech_profile_recovery();
+        check_catalog_recovery(binary, false);
+        check_catalog_recovery(binary, true);
         check_burst_delivery(binary);
         check_synthesis_timeout(binary, false, XSPEAK_STREAM);
         check_synthesis_timeout(binary, true, XSPEAK_STREAM);

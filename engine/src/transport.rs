@@ -9,6 +9,8 @@ const FRAME_LIMIT: usize = 128 * 1024;
 const PROTOCOL_VERSION: u32 = 1;
 
 #[cfg(windows)]
+mod windows_clipboard;
+#[cfg(windows)]
 mod windows_folder;
 
 #[derive(Deserialize)]
@@ -29,6 +31,12 @@ pub struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Command {
+    #[cfg(windows)]
+    Clipboard {
+        protocol: u32,
+        text: Option<String>,
+    },
+
     PickFolder {
         protocol: u32,
         #[serde(default)]
@@ -134,6 +142,30 @@ pub fn serve() -> Result<()> {
             Err(error) => json!({"type":"folder_pick","detail":locale::detail(&error)}),
         };
         return message(&mut output, reply);
+    }
+    #[cfg(windows)]
+    if let Command::Clipboard {
+        protocol: PROTOCOL_VERSION,
+        text,
+    } = first
+    {
+        let ok = if let Some(text) = text {
+            windows_clipboard::copy(&text)
+        } else if let Some(text) = windows_clipboard::paste() {
+            let mut rest = text.as_str();
+            while !rest.is_empty() {
+                let split = rest.floor_char_boundary(8192);
+                message(
+                    &mut output,
+                    json!({"type":"clipboard","text":&rest[..split]}),
+                )?;
+                rest = &rest[split..];
+            }
+            true
+        } else {
+            false
+        };
+        return message(&mut output, json!({"type":"clipboard","ok":ok}));
     }
     let Command::Init {
         root,
@@ -292,6 +324,9 @@ pub fn serve() -> Result<()> {
                 let result = (|| -> Result<(Engine, Value)> {
                     let next = match action {
                         ModelsAction::Default => Engine::open(root.clone())?,
+                        ModelsAction::Rescan if engine.root != root => {
+                            open_custom_root(engine.root.clone())?
+                        }
                         ModelsAction::Rescan => Engine::open(engine.root.clone())?,
                         ModelsAction::Apply => open_custom_root(
                             requested.with_context(|| locale::message("error.folder_enter"))?,

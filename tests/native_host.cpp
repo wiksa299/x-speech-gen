@@ -12,6 +12,7 @@
 #include "plugin.hpp"
 #ifdef __linux__
 #include "locale.hpp"
+#include <nlohmann/json.hpp>
 #include "window.hpp"
 #include <signal.h>
 #include <unistd.h>
@@ -30,6 +31,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <thread>
@@ -279,6 +281,54 @@ void XPLMDrawCalls(const XPLMMesh_t* mesh, int count, const XPLMDrawCall_t*) {
 }
 }
 
+#ifdef __linux__
+void check_model_folder_recovery(const fs::path& assets) {
+    current = 1;
+    plugins[1].disable();
+    const auto fallback = root / "bundled";
+    fs::create_directories(fallback / "models");
+    fs::create_directory_symlink(assets / "models/phonon-31m-en", fallback / "models/phonon-31m-en");
+    setenv("XSPEAK_MODEL_ROOT", fallback.c_str(), 1);
+    const auto custom = root / "external";
+    const std::string voice = "FXxJ9mANRq6BCTX5";
+    const auto profile = root / "X-Speech-Speak.json";
+    using Json = nlohmann::json;
+    const Json saved{{"model", "phonon-40m-multilingual"}, {"language", "fr"}, {"voice", voice},
+                     {"model_root", custom.u8string()}};
+    std::ofstream(profile) << saved;
+
+    auto defaults_match = [](const std::string& model, const std::string& language, const std::string& voice) {
+        auto query = request(3, make_request(XSPEAK_GET_CAPABILITIES));
+        if (query.status != XSPEAK_OUTPUT_LIMIT) return false;
+        std::string bytes(query.result_bytes, '\0');
+        query.result = bytes.data();
+        query.result_capacity = query.result_bytes;
+        if (request(3, query).status != XSPEAK_OK) return false;
+        const auto catalog = Json::parse(bytes.c_str());
+        return catalog.at("default_model") == model && catalog.at("default_language") == language &&
+            catalog.at("default_voice") == voice;
+    };
+    require(plugins[1].enable() == 1, "Could not enable fallback fixture");
+    wait_for([&] { return defaults_match("phonon-31m-en", "en", "default"); }, "Bundled fallback was not used");
+    current = 1;
+    plugins[1].disable(); // Flush any pending preference writes before inspecting the file.
+    std::ifstream file(profile);
+    require(Json::parse(file) == saved, "Fallback overwrote saved speech settings");
+    require(plugins[1].enable() == 1, "Could not restart fallback fixture");
+    wait_for([&] { return defaults_match("phonon-31m-en", "en", "default"); }, "Fallback did not survive restart");
+
+    // Public-model CI has only 31M. The complete model suite also exercises reconnection in a live provider.
+    if (fs::exists(assets / "models/phonon-40m-multilingual/model.q8.gguf") &&
+        fs::exists(assets / "voices" / (voice + ".safetensors"))) {
+        fs::create_directory_symlink(assets, custom);
+        const auto pid = find_worker_pid();
+        require(pid > 0 && kill(pid, SIGKILL) == 0, "Could not restart the helper after reconnecting the folder");
+        wait_for([&] { return defaults_match("phonon-40m-multilingual", "fr", voice); },
+            "Reload did not restore the saved French model and voice");
+    }
+}
+#endif
+
 void check_locales(const fs::path& catalogs) {
     auto reload = [&](XPLMLanguageCode language, const char* settings, const char* diagnostic) {
         sim_language = language;
@@ -352,12 +402,13 @@ void check_clipboard() {
     xspeak::Locale locale;
     std::string sample = "Sample";
     bool focus = true;
-    xspeak::Window editor([&] {
+    std::unique_ptr<xspeak::Window> editor;
+    editor = std::make_unique<xspeak::Window>([&] {
         if (std::exchange(focus, false)) ImGui::SetKeyboardFocusHere();
-        editor.edit_text("##sample", sample);
+        editor->edit_text("##sample", sample);
     });
-    editor.load_locale(locale, root, 1);
-    editor.show("Clipboard");
+    editor->load_locale(locale, root, 1);
+    editor->show("Clipboard");
     auto& window = plugins[0].window;
     auto id = reinterpret_cast<XPLMWindowID>(&window);
     const auto draw = [&] { window.drawWindowFunc(id, window.refcon); };
@@ -385,6 +436,14 @@ void check_clipboard() {
     until([&] { return sample == "Confirmation différée"; }, "Deferred paste did not replace the selection");
     shortcut('Z');
     require(sample == "Sample", "Deferred paste could not be undone");
+    fs::remove(started);
+    fs::remove(release);
+    shortcut('V');
+    until([&] { return fs::exists(started); }, "Slow clipboard fixture did not start");
+    const auto shutdown = Clock::now();
+    editor.reset();
+    require(Clock::now() - shutdown < 500ms, "Window destruction waited for the clipboard timeout");
+
 }
 #endif
 
@@ -574,6 +633,7 @@ int main(int argc, char** argv) {
              "No recovery after cancellation timeout");
     require(results[stalled.request_id].status == XSPEAK_CANCELLED &&
             results[waiting.request_id].status == XSPEAK_ENGINE_LOST, "Incorrect per-client timeout status");
+    check_model_folder_recovery(fs::absolute(fs::u8path(argv[4])));
 #endif
 
     for (int id : {2, 1}) {
