@@ -1448,8 +1448,8 @@ void Provider::draw_activity() {
                 ImGui::TableSetupColumn("##status", ImGuiTableColumnFlags_WidthFixed, status_column);
                 ImGui::TableNextColumn();
                 const bool clipped = ImGui::CalcTextSize(row.name.c_str()).x + indent > ImGui::GetContentRegionAvail().x;
-                ImGui::PushStyleColor(ImGuiCol_HeaderHovered, {1.f, 1.f, 1.f, .06f});
-                ImGui::PushStyleColor(ImGuiCol_HeaderActive, {1.f, 1.f, 1.f, .11f});
+                ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(0, 0, 0, 0));
+                ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32(0, 0, 0, 0));
                 open = ImGui::TreeNodeEx("detail", ImGuiTreeNodeFlags_SpanAllColumns | ImGuiTreeNodeFlags_NoTreePushOnOpen,
                                          "%s", row.name.c_str());
                 ImGui::PopStyleColor(2);
