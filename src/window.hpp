@@ -24,7 +24,10 @@ inline constexpr float compact_control_label_gap = 8.f;
 float push_compact_control_style();
 void pop_compact_control_style();
 bool begin_scroll_page(const char* id);
+bool begin_settings_tabs(const char* id);
+bool begin_settings_tab(const char* label);
 void draw_disclosure_triangle(bool open);
+void wrapped_item_tooltip(const char* text, bool focused = false);
 
 class Window {
 public:
@@ -43,6 +46,7 @@ public:
     void include_glyphs(std::string_view text);
     bool edit_text(const char* label, std::string& value, float height = 0, const char* hint = nullptr);
     void section_heading(const char* text, bool field_label = false) const;
+    void help_heading(const char* title, const char* help);
     bool visible() const;
     bool pointer_pressed() const { return mouse_down_; }
 
@@ -90,6 +94,7 @@ private:
     void* texture_ = nullptr;
     bool mouse_down_ = false;
     bool keyboard_ = false;
+    bool keyboard_navigation_ = false;
     float frame_time_ = 0;
 };
 

@@ -12,6 +12,7 @@
 #include "plugin.hpp"
 #ifdef __linux__
 #include "locale.hpp"
+#include <imgui_internal.h>
 #include <nlohmann/json.hpp>
 #include "window.hpp"
 #include <signal.h>
@@ -51,6 +52,8 @@ unsigned locale_warnings = 0;
 fs::path root;
 unsigned draw_calls = 0;
 int provider_minimum_width = 0;
+int mouse_x = 0, mouse_y = 0;
+XPLMWindowID keyboard_focus = nullptr;
 std::set<std::uint32_t> provider_colors;
 struct Plugin {
     void* module = nullptr;
@@ -243,7 +246,7 @@ void XPLMUnregisterFlightLoopCallback(XPLMFlightLoop_f, void*) { plugins[current
 void XPLMGetScreenBoundsGlobal(int* left, int* top, int* right, int* bottom) {
     *left = 0; *top = 900; *right = 1200; *bottom = 0;
 }
-void XPLMGetMouseLocationGlobal(int* x, int* y) { *x = 0; *y = 0; }
+void XPLMGetMouseLocationGlobal(int* x, int* y) { *x = mouse_x; *y = mouse_y; }
 XPLMWindowID XPLMCreateWindowEx(XPLMCreateWindow_t* params) {
     plugins[current].window = *params;
     return reinterpret_cast<XPLMWindowID>(&plugins[current].window);
@@ -256,7 +259,7 @@ int XPLMGetWindowIsVisible(XPLMWindowID window) { return reinterpret_cast<XPLMCr
 void XPLMSetWindowIsVisible(XPLMWindowID window, int visible) { reinterpret_cast<XPLMCreateWindow_t*>(window)->visible = visible; }
 void XPLMBringWindowToFront(XPLMWindowID) {}
 void XPLMSetWindowTitle(XPLMWindowID, const char*) {}
-void XPLMTakeKeyboardFocus(XPLMWindowID) {}
+void XPLMTakeKeyboardFocus(XPLMWindowID id) { keyboard_focus = id; }
 void XPLMGetWindowGeometry(XPLMWindowID window, int* left, int* top, int* right, int* bottom) {
     const auto& w = *reinterpret_cast<XPLMCreateWindow_t*>(window);
     *left = w.left; *top = w.top; *right = w.right; *bottom = w.bottom;
@@ -385,11 +388,31 @@ void check_scroll_page() {
     current = 0;
     bool long_page = false;
     float page_width = 0.f, content_width = 0.f, scrollbar_width = 0.f;
+    bool rounded_track = false, thumb_over_track = false;
     xspeak::Window editor([&] {
+        auto* parent_draw = ImGui::GetWindowDrawList();
+        const auto first_index = parent_draw->IdxBuffer.Size;
         if (xspeak::begin_scroll_page("test-scroll")) {
             page_width = ImGui::GetWindowWidth();
             content_width = ImGui::GetContentRegionAvail().x;
             scrollbar_width = ImGui::GetStyle().ScrollbarSize;
+            rounded_track = thumb_over_track = false;
+            auto* page = ImGui::GetCurrentWindow();
+            if (page->ScrollbarY) {
+                const auto track = ImGui::GetWindowScrollbarRect(page, ImGuiAxis_Y);
+                const auto background = ImGui::GetColorU32(ImGuiCol_ScrollbarBg);
+                const auto grab = ImGui::GetColorU32(ImGuiCol_ScrollbarGrab);
+                bool left_edge = false, square_corner = false;
+                for (int i = first_index; i < parent_draw->IdxBuffer.Size; ++i) {
+                    const auto& vertex = parent_draw->VtxBuffer[parent_draw->IdxBuffer[i]];
+                    if (vertex.col == background && vertex.pos.x <= track.Min.x + 1.5f) {
+                        left_edge = true;
+                        square_corner |= vertex.pos.y <= track.Min.y + 1.5f || vertex.pos.y >= track.Max.y - 1.5f;
+                    }
+                    if (vertex.col == grab && left_edge) thumb_over_track = true;
+                }
+                rounded_track = left_edge && !square_corner;
+            }
             ImGui::Dummy({content_width, long_page ? 1000.f : 20.f});
         }
         ImGui::EndChild();
@@ -408,10 +431,42 @@ void check_scroll_page() {
         long_page = true;
         draw();
         require(content_width == page_width - scrollbar_width - 8.f, "Missing 8-unit gutter beside the scrollbar");
+        require(rounded_track, "Scrollbar track has a square left corner");
+        require(thumb_over_track, "Scrollbar track covers the thumb");
         long_page = false;
         draw();
         require(content_width == page_width, "Page retained a gutter after its scrollbar disappeared");
     }
+}
+
+void check_help_marker_focus() {
+    current = 0;
+    ImVec2 min{}, max{};
+    std::unique_ptr<xspeak::Window> editor;
+    editor = std::make_unique<xspeak::Window>([&] {
+        editor->help_heading("Default Voice", "Client plugins can override the default voice per request.");
+        min = ImGui::GetItemRectMin();
+        max = ImGui::GetItemRectMax();
+    });
+    editor->show("Help marker");
+    auto& window = plugins[0].window;
+    auto id = reinterpret_cast<XPLMWindowID>(&window);
+    const auto draw = [&] { window.drawWindowFunc(id, window.refcon); };
+    draw();
+    draw();
+    require(max.x - min.x == 16.f, "Help marker has the wrong width");
+    require(!keyboard_focus, "Help marker acquired focus without user input");
+    mouse_x = window.left + int((min.x + max.x) / 2.f);
+    mouse_y = window.top - int((min.y + max.y) / 2.f);
+    window.handleMouseClickFunc(id, mouse_x, mouse_y, xplm_MouseDown, window.refcon);
+    draw();
+    require(keyboard_focus == id, "Help marker did not acquire keyboard focus");
+    window.handleMouseClickFunc(id, mouse_x, mouse_y, xplm_MouseUp, window.refcon);
+    draw();
+    window.handleKeyFunc(id, 0, xplm_DownFlag, XPLM_VK_ESCAPE, window.refcon, 0);
+    draw();
+    require(!keyboard_focus, "Escape did not release keyboard focus");
+    mouse_x = mouse_y = 0;
 }
 
 void check_clipboard() {
@@ -489,6 +544,10 @@ int main(int argc, char** argv) {
     root = fs::temp_directory_path() / ("xspeak-native-" + std::to_string(Clock::now().time_since_epoch().count()));
     require(fs::create_directory(root), "Cannot create test directory");
     if (argc == 6) fs::copy(fs::u8path(argv[5]), root / "locales", fs::copy_options::recursive);
+#ifdef __linux__
+    check_scroll_page();
+    check_help_marker_focus();
+#endif
     fs::create_directories(root / "bin");
     const auto engine = fs::absolute(fs::u8path(argv[3]));
 #ifdef __linux__
@@ -681,7 +740,6 @@ int main(int argc, char** argv) {
 #endif
     }
 #ifdef __linux__
-    check_scroll_page();
     if (argc == 6) check_clipboard();
 #endif
     fs::remove_all(root);

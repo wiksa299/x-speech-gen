@@ -35,6 +35,7 @@ using FontFace = std::pair<fs::path, int>;
 constexpr ImWchar base_glyphs[] = {0x0020, 0x052f, 0x2000, 0x206f, 0};
 constexpr int max_window_extent = 32767;
 constexpr std::size_t max_input_glyphs = 4096;
+constexpr ImVec2 tab_padding{10.f, 7.f};
 
 std::vector<FontFace> cjk_fonts(const std::string& code) {
 #ifdef _WIN32
@@ -77,16 +78,58 @@ void pop_compact_control_style() {
 }
 
 bool begin_scroll_page(const char* id) {
-    if (!ImGui::BeginChild(id, {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) return false;
+    auto* parent_draw = ImGui::GetWindowDrawList();
+    const auto track_color = ImGui::GetColorU32(ImGuiCol_ScrollbarBg);
+    // ImGui may draw child decorations in the parent. Keep the track behind either draw list.
+    parent_draw->ChannelsSplit(2);
+    parent_draw->ChannelsSetCurrent(1);
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, IM_COL32(0, 0, 0, 0));
+    const bool visible = ImGui::BeginChild(id, {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    ImGui::PopStyleColor();
     auto& page = *ImGui::GetCurrentWindow();
-    if (page.ScrollbarY) {
+    if (visible && page.ScrollbarY) {
+        parent_draw->ChannelsSetCurrent(0);
+        const auto track = ImGui::GetWindowScrollbarRect(&page, ImGuiAxis_Y);
+        const float radius = std::min({5.f, track.GetWidth() * .5f, track.GetHeight() * .5f});
+        parent_draw->AddRectFilled(track.Min, track.Max, track_color, radius);
         // Keep the content clear of the scrollbar without moving its left edge.
         constexpr float scrollbar_gap = 8.f;
         page.WorkRect.Max.x -= scrollbar_gap;
         page.ParentWorkRect.Max.x -= scrollbar_gap;
         page.ContentRegionRect.Max.x -= scrollbar_gap;
     }
+    parent_draw->ChannelsMerge();
+    return visible;
+}
+
+bool begin_settings_tabs(const char* id) {
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, tab_padding);
+    ImGui::PushStyleVar(ImGuiStyleVar_TabBarBorderSize, 0.f);
+    const bool visible = ImGui::BeginTabBar(id, ImGuiTabBarFlags_DrawSelectedOverline);
+    ImGui::PopStyleVar(2);
+    if (!visible) return false;
+    // ImGui uses the selected tab fill for the separator. Use the neutral border color here.
+    const auto& rect = ImGui::GetCurrentTabBar()->BarRect;
+    ImGui::GetWindowDrawList()->AddRectFilled({rect.Min.x, rect.Max.y - 1.f}, rect.Max,
+                                             ImGui::GetColorU32(ImGuiCol_Border));
     return true;
+}
+
+bool begin_settings_tab(const char* label) {
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, tab_padding);
+    const bool selected = ImGui::BeginTabItem(label);
+    ImGui::PopStyleVar();
+    return selected;
+}
+
+void wrapped_item_tooltip(const char* text, bool focused) {
+    if (!focused && !ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) return;
+    if (!ImGui::BeginTooltip()) return;
+    const float width = std::clamp(ImGui::GetIO().DisplaySize.x - 40.f, 1.f, 360.f);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
+    draw_feedback(text);
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
 }
 
 void draw_disclosure_triangle(bool open) {
@@ -112,6 +155,7 @@ Window::Window(std::function<void()> draw, int width, int height, const std::fil
         io.IniFilename = nullptr;
         io.LogFilename = nullptr;
         io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         auto& platform = ImGui::GetPlatformIO();
         platform.Platform_ClipboardUserData = this;
         platform.Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
@@ -426,6 +470,37 @@ void Window::section_heading(const char* text, bool field_label) const {
     if (field_label) ImGui::PopStyleVar();
 }
 
+void Window::help_heading(const char* title, const char* help) {
+    constexpr float size = 16.f;
+    constexpr float gap = 8.f;
+    const float available = ImGui::GetContentRegionAvail().x;
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(1.f, available - size - gap));
+    section_heading(title);
+    ImGui::PopTextWrapPos();
+    const float height = std::max(size, ImGui::GetItemRectSize().y);
+    ImGui::SameLine(0.f, gap);
+    ImGui::InvisibleButton("##help", {size, height}, ImGuiButtonFlags_EnableNav);
+
+    // Match X-Copilote's vector marker independently of the active font.
+    const auto position = ImGui::GetItemRectMin();
+    const ImVec2 center{position.x + size * .5f, position.y + height * .5f};
+    const auto color = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    auto* draw = ImGui::GetWindowDrawList();
+    constexpr float glyph_scale = .75f;
+    const auto point = [&](float x, float y) {
+        return ImVec2{center.x + x * glyph_scale, center.y + y * glyph_scale};
+    };
+    draw->AddCircle(center, 7.f, color);
+    draw->PathLineTo(point(-2.6f, -2.3f));
+    draw->PathBezierCubicCurveTo(point(-2.6f, -5.f), point(2.6f, -5.f), point(2.6f, -2.3f));
+    draw->PathBezierCubicCurveTo(point(2.6f, -.3f), point(0.f, -.5f), point(0.f, 1.5f));
+    draw->PathStroke(color);
+    draw->AddCircleFilled(point(0.f, 3.8f), .7f * glyph_scale, color);
+
+    if (ImGui::IsItemClicked()) keyboard_navigation_ = true;
+    wrapped_item_tooltip(help, keyboard_navigation_ && ImGui::IsItemFocused());
+}
+
 void Window::show(const char* title) {
     if (!window_) return;
     set_title(title);
@@ -443,6 +518,7 @@ void Window::hide() {
     mouse_down_ = false;
     if (keyboard_) XPLMTakeKeyboardFocus(nullptr);
     keyboard_ = false;
+    keyboard_navigation_ = false;
     paste_field_ = 0;
     paste_text_.reset();
     ImGui::GetIO().AddMouseButtonEvent(0, false);
@@ -466,6 +542,7 @@ int Window::click_cb(XPLMWindowID, int x, int y, XPLMMouseStatus status, void* d
     self.position(x, y);
     if (status != xplm_MouseDrag) {
         self.mouse_down_ = status == xplm_MouseDown;
+        if (self.mouse_down_) self.keyboard_navigation_ = false;
         ImGui::GetIO().AddMouseButtonEvent(0, self.mouse_down_);
     }
     return 1;
@@ -485,12 +562,16 @@ void Window::key_cb(XPLMWindowID, char character, XPLMKeyFlags flags, char key, 
     auto& io = ImGui::GetIO();
     if (losing) {
         self.keyboard_ = false;
+        self.keyboard_navigation_ = false;
         self.paste_field_ = 0;
         self.paste_text_.reset();
         io.AddFocusEvent(false);
         return;
     }
     const bool down = (flags & xplm_UpFlag) == 0;
+    if (down && key == XPLM_VK_ESCAPE) self.keyboard_navigation_ = false;
+    if (down && key == XPLM_VK_TAB && self.keyboard_ && !(flags & (xplm_ControlFlag | xplm_OptionAltFlag)))
+        self.keyboard_navigation_ = true;
 #ifdef __APPLE__
     io.AddKeyEvent(ImGuiMod_Super, (flags & xplm_ControlFlag) != 0);
 #else
@@ -503,6 +584,7 @@ void Window::key_cb(XPLMWindowID, char character, XPLMKeyFlags flags, char key, 
     }
     constexpr std::pair<int, ImGuiKey> keys[] = {
         {XPLM_VK_BACK, ImGuiKey_Backspace}, {XPLM_VK_DELETE, ImGuiKey_Delete},
+        {XPLM_VK_TAB, ImGuiKey_Tab}, {XPLM_VK_SPACE, ImGuiKey_Space},
         {XPLM_VK_LEFT, ImGuiKey_LeftArrow}, {XPLM_VK_RIGHT, ImGuiKey_RightArrow},
         {XPLM_VK_UP, ImGuiKey_UpArrow}, {XPLM_VK_DOWN, ImGuiKey_DownArrow},
         {XPLM_VK_HOME, ImGuiKey_Home}, {XPLM_VK_END, ImGuiKey_End},
@@ -558,8 +640,9 @@ void Window::draw() {
     paste_text_.reset();
     draw_clipboard_notice();
     ImGui::Render();
-    if (io.WantTextInput != keyboard_) {
-        keyboard_ = io.WantTextInput;
+    const bool wants_keyboard = io.WantTextInput || keyboard_navigation_;
+    if (wants_keyboard != keyboard_) {
+        keyboard_ = wants_keyboard;
         XPLMTakeKeyboardFocus(keyboard_ ? window_ : nullptr);
         if (keyboard_) io.AddFocusEvent(true);
     }

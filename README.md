@@ -36,7 +36,7 @@ Japanese (`ja.json`), simplified Chinese (`zh.json`), and Korean (`ko.json`) cat
 
 ### Pronunciation preview and text fields
 
-In **Test**, **Preview pronunciation** prepares the text with the selected radio profile without generating audio. If other requests are running, the preview displays its queue status. Use **Cancel** to discard a waiting or in-progress preview.
+In **Test**, **Preview pronunciation** prepares the text with the selected radio profile without generating audio. Hover over **Sample text** for the preview hint. If other requests are running, the preview displays its queue status. Use **Cancel** to discard a waiting or in-progress preview.
 
 Speak’s audio previews start with 240 ms buffered or as soon as a shorter preview is complete. After an underrun they wait for the buffer to refill, then resume from the next sample.
 
@@ -73,14 +73,14 @@ The card shows one line per loaded model in its upper-right corner and identifie
 | Policy | When the helper releases the model |
 | --- | --- |
 | **After each use** | When the synthesis queue becomes empty. A model preloaded at startup stays ready for the first synthesis. |
-| **When the engine stops** | When you disable, suspend, or restart the engine, disable the provider, or exit X-Plane. |
+| **On engine stop** | When you disable, suspend, or restart the engine, disable the provider, or exit X-Plane. |
 | **After inactivity** | Once the queue is idle for the selected **1–60 minutes**. The default is **5 minutes**. |
 
 The provider keeps the model catalog available after unloading. On standby, the next synthesis wakes the helper and loads the requested model. Re-enabling, resuming, or restarting the engine applies the configured load policy.
 
 **Allow clients to load another model** defaults to **Disallowed**. When enabled, the secondary helper loads the client’s requested model on first use. It can retain one model at a time. Requests for a different model wait for the secondary helper to finish, then replace its model. The primary helper continues using the saved default. The secondary helper can also serve the default model when two syntheses are enabled and the primary helper is busy.
 
-**Unload secondary model** controls how long the secondary helper keeps its last model loaded. **After each use** is the default and releases it when it has no more work. **After inactivity** keeps it for **1–60 minutes**. **When the engine stops** retains it while the engine stays active or until it needs to load a different model. When model overrides are disabled, the secondary helper releases any extra copy of the default model after use.
+**Unload secondary model** controls how long the secondary helper keeps its last model loaded. **After each use** is the default and releases it when it has no more work. **After inactivity** keeps it for **1–60 minutes**. **On engine stop** retains it while the engine stays active or until it needs to load a different model. When model overrides are disabled, the secondary helper releases any extra copy of the default model after use.
 
 ### Synthesis Defaults
 

@@ -279,15 +279,6 @@ struct GenerationDefaults {
     }
 };
 
-void wrapped_item_tooltip(const char* text) {
-    if (!ImGui::BeginItemTooltip()) return;
-    const float width = std::max(1.f, std::min(360.f, ImGui::GetIO().DisplaySize.x - 40.f));
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
-    draw_feedback(text);
-    ImGui::PopTextWrapPos();
-    ImGui::EndTooltip();
-}
-
 void settings_label(const char* label, const char* tooltip = nullptr) {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {ImGui::GetStyle().ItemSpacing.x, field_label_gap});
     ImGui::TextWrapped("%s", ui.text(label));
@@ -1177,8 +1168,7 @@ bool Provider::draw_model_settings(bool ready) {
 
 void Provider::draw_generation_settings(bool ready) {
     if (ImGui::BeginChild("generation-settings", {}, card_flags)) {
-        window->section_heading(ui.text("generation.title"));
-        draw_feedback(ui.text("generation.defaults_hint"));
+        window->help_heading(ui.text("generation.title"), ui.text("generation.defaults_hint"));
         ImGui::BeginDisabled(!ready);
         const bool columns = begin_paired_fields("generation-options", paired_engine_fields_min_width);
         const auto draw_pair = [&](const char* left, const char* left_hint, const char* right, const char* right_hint,
@@ -1248,7 +1238,7 @@ void Provider::draw_settings(bool ready) {
     bool speech_selected = draw_model_settings(ready);
     draw_models_folder(ready);
     if (ImGui::BeginChild("voice-settings", {}, card_flags)) {
-        window->section_heading(ui.text("voice.title"));
+        window->help_heading(ui.text("voice.title"), ui.text("voice.default_help"));
         ImGui::BeginDisabled(!ready || local_request || player->playing());
         const bool paired = begin_paired_fields("voice-selection", paired_model_fields_min_width);
         const bool catalog_available = catalog_cache.is_object();
@@ -1323,13 +1313,12 @@ void Provider::draw_settings(bool ready) {
         if (paired) end_paired_fields();
         ImGui::EndDisabled();
         draw_listen(LocalAction::Voice, ready);
-        draw_feedback(ui.text("voice.default_help"));
     }
     ImGui::EndChild();
 
     draw_generation_settings(ready);
     if (ImGui::BeginChild("radio-settings", {}, card_flags)) {
-        window->section_heading(ui.text("radio.default"));
+        window->help_heading(ui.text("radio.default"), ui.text("radio.hint"));
         ImGui::BeginDisabled(!ready || local_request);
         const auto radio_size = push_compact_control_style();
         if (ImGui::RadioButton(ui.label("radio.sera"), !synthesis.faa)) synthesis.faa = false;
@@ -1338,7 +1327,6 @@ void Provider::draw_settings(bool ready) {
         if (ImGui::RadioButton(faa_label, synthesis.faa)) synthesis.faa = true;
         pop_compact_control_style();
         ImGui::EndDisabled();
-        draw_feedback(ui.text("radio.hint"));
         const auto error = service->preferences_error();
         draw_feedback(error.c_str(), FeedbackTone::Error);
         if (!invalid_setting.empty()) {
@@ -1370,7 +1358,7 @@ void Provider::draw_test(bool ready) {
             prepared.clear();
             info.clear();
         }
-        settings_label("test.sample");
+        settings_label("test.sample", "test.hint");
         if (window->edit_text("##sample", text, 92)) {
             prepared.clear();
             info.clear();
@@ -1382,7 +1370,7 @@ void Provider::draw_test(bool ready) {
             const auto* state = cancelling_preview ? "test.cancelling" :
                 service->request_queued(local_client, local_request) ? "test.waiting" : "test.preparing";
             draw_feedback(ui.text(state));
-        } else if (prepared.empty()) draw_feedback(ui.text("test.hint"));
+        } else if (prepared.empty()) draw_feedback("—");
         else ImGui::TextWrapped("%s", prepared.c_str());
         if (preparing) {
             ImGui::BeginDisabled(cancelling_preview);
@@ -1642,6 +1630,8 @@ void Provider::draw() {
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {10, 6});
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.f);
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 6.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_TabRounding, 5.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_TabBarOverlineSize, 2.f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, {0.164f, 0.176f, 0.199f, 1.f});
     ImGui::PushStyleColor(ImGuiCol_PopupBg, {0.16f, 0.176f, 0.199f, 1.f});
     ImGui::PushStyleColor(ImGuiCol_Border, {0.25f, 0.27f, 0.30f, 1.f});
@@ -1650,26 +1640,27 @@ void Provider::draw() {
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, {0.23f, 0.45f, 0.68f, 1.f});
     ImGui::PushStyleColor(ImGuiCol_Tab, {0.165f, 0.187f, 0.225f, 1.f});
     ImGui::PushStyleColor(ImGuiCol_TabSelected, {0.21f, 0.32f, 0.48f, 1.f});
-    if (ImGui::BeginTabBar("settings-tabs", ImGuiTabBarFlags_DrawSelectedOverline)) {
-        if (ImGui::BeginTabItem(ui.label("menu.settings"))) {
+    ImGui::PushStyleColor(ImGuiCol_TabSelectedOverline, IM_COL32(66, 150, 250, 255));
+    if (begin_settings_tabs("settings-tabs")) {
+        if (begin_settings_tab(ui.label("menu.settings"))) {
             if (begin_scroll_page("settings-scroll"))
                 draw_settings(ready);
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(ui.label("tab.test"))) {
+        if (begin_settings_tab(ui.label("tab.test"))) {
             if (begin_scroll_page("test-scroll"))
                 draw_test(ready);
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(ui.label("tab.activity"))) {
+        if (begin_settings_tab(ui.label("tab.activity"))) {
             if (begin_scroll_page("activity-scroll"))
                 draw_activity();
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(ui.label("tab.diagnostic"))) {
+        if (begin_settings_tab(ui.label("tab.diagnostic"))) {
             if (begin_scroll_page("diagnostic-scroll"))
                 draw_diagnostic();
             ImGui::EndChild();
@@ -1677,8 +1668,8 @@ void Provider::draw() {
         }
         ImGui::EndTabBar();
     }
-    ImGui::PopStyleColor(8);
-    ImGui::PopStyleVar(4);
+    ImGui::PopStyleColor(9);
+    ImGui::PopStyleVar(6);
 }
 
 }
