@@ -129,7 +129,8 @@ void test_models_folder(const fs::path& engine, const fs::path& model_assets) {
             std::ofstream(preferences) << saved;
         }
         std::uint64_t id = 0;
-        require(service.submit(-1, "{frequency:118.050}", {{"model","phonon-31m-en"}}, XSPEAK_COMPLETE, id, true) == XSPEAK_OK,
+        require(service.submit(-1, "{frequency:118.050}", {{"model","phonon-31m-en"}}, XSPEAK_COMPLETE, id,
+            SynthesisMode::PrepareOnly) == XSPEAK_OK,
             "Model in the new folder cannot be selected");
         bool previewed = false;
         wait_for([&] {
@@ -450,7 +451,8 @@ int main(int argc, char** argv) {
     faa_default["radio_profile"] = "faa";
     std::map<std::uint64_t, std::string> expected;
     auto submit_radio = [&](const Json& defaults, const char* prepared) {
-        require(service.request(-1, radio, defaults) == XSPEAK_OK, "Radio request rejected");
+        require(service.request(-1, radio, defaults, SynthesisMode::SpeakWithPreparedText) == XSPEAK_OK,
+            "Radio request rejected");
         expected.emplace(radio.request_id, prepared);
     };
     radio.struct_size = offsetof(XSpeakRequest, radio_profile);
@@ -494,7 +496,7 @@ int main(int argc, char** argv) {
 
     const auto check_diagnostic = [&](const char* detail) {
         std::uint64_t id = 0;
-        require(service.submit(-1, "{unknown:1}", options, XSPEAK_COMPLETE, id, true) == XSPEAK_OK,
+        require(service.submit(-1, "{unknown:1}", options, XSPEAK_COMPLETE, id, SynthesisMode::PrepareOnly) == XSPEAK_OK,
             "Localized preview was not accepted");
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (std::chrono::steady_clock::now() < deadline) {

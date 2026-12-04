@@ -27,6 +27,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -388,20 +389,34 @@ void check_scroll_page() {
     current = 0;
     bool long_page = false;
     float page_width = 0.f, content_width = 0.f, scrollbar_width = 0.f;
-    bool rounded_track = false, thumb_over_track = false;
+    float scroll = 0.f, scroll_max = 0.f;
+    bool inset_track = false, stays_in_window = false, separator_visible = false;
+    bool rounded_track = false, thumb_over_track = false, inset_thumb = false;
     xspeak::Window editor([&] {
+        require(xspeak::begin_settings_tabs("test-tabs"), "Missing tabs in scroll test");
         auto* parent_draw = ImGui::GetWindowDrawList();
+        const auto bar = ImGui::GetCurrentTabBar()->BarRect;
+        const auto bottom = ImGui::GetWindowPos().y + ImGui::GetWindowHeight();
+        stays_in_window = !ImGui::GetCurrentWindow()->ScrollbarY && ImGui::GetScrollMaxY() == 0.f;
+        if (!xspeak::begin_settings_tab("Test")) {
+            xspeak::end_settings_tabs();
+            return;
+        }
         const auto first_index = parent_draw->IdxBuffer.Size;
         if (xspeak::begin_scroll_page("test-scroll")) {
             page_width = ImGui::GetWindowWidth();
             content_width = ImGui::GetContentRegionAvail().x;
             scrollbar_width = ImGui::GetStyle().ScrollbarSize;
-            rounded_track = thumb_over_track = false;
+            rounded_track = thumb_over_track = inset_track = inset_thumb = false;
             auto* page = ImGui::GetCurrentWindow();
+            scroll = ImGui::GetScrollY();
+            scroll_max = ImGui::GetScrollMaxY();
             if (page->ScrollbarY) {
                 const auto track = ImGui::GetWindowScrollbarRect(page, ImGuiAxis_Y);
-                const auto background = ImGui::GetColorU32(ImGuiCol_ScrollbarBg);
-                const auto grab = ImGui::GetColorU32(ImGuiCol_ScrollbarGrab);
+                inset_track = track.Min.y - bar.Max.y == 8.f && bottom - track.Max.y == 8.f;
+                constexpr auto background = IM_COL32(33, 33, 36, 255);
+                constexpr auto grab = IM_COL32(88, 88, 92, 255);
+                ImRect thumb{track.Max, track.Min};
                 bool left_edge = false, square_corner = false;
                 for (int i = first_index; i < parent_draw->IdxBuffer.Size; ++i) {
                     const auto& vertex = parent_draw->VtxBuffer[parent_draw->IdxBuffer[i]];
@@ -409,14 +424,31 @@ void check_scroll_page() {
                         left_edge = true;
                         square_corner |= vertex.pos.y <= track.Min.y + 1.5f || vertex.pos.y >= track.Max.y - 1.5f;
                     }
-                    if (vertex.col == grab && left_edge) thumb_over_track = true;
+                    if (vertex.col == grab) {
+                        thumb.Add(vertex.pos);
+                        thumb_over_track |= left_edge;
+                    }
                 }
                 rounded_track = left_edge && !square_corner;
+                const auto near_three = [](float margin) { return std::abs(margin - 3.f) <= .75f; };
+                const auto end_gap = scroll == 0.f ? thumb.Min.y - track.Min.y : track.Max.y - thumb.Max.y;
+                inset_thumb = !thumb.IsInverted() && near_three(end_gap) &&
+                    near_three(thumb.Min.x - track.Min.x) && near_three(track.Max.x - thumb.Max.x);
             }
             ImGui::Dummy({content_width, long_page ? 1000.f : 20.f});
         }
         ImGui::EndChild();
-    });
+        ImGui::EndTabItem();
+        const auto separator_start = parent_draw->VtxBuffer.Size;
+        const auto border = ImGui::GetColorU32(ImGuiCol_Border);
+        xspeak::end_settings_tabs();
+        separator_visible = parent_draw->VtxBuffer.Size == separator_start + 4 &&
+            parent_draw->VtxBuffer[separator_start].col == border &&
+            parent_draw->VtxBuffer[separator_start].pos.x == bar.Min.x &&
+            parent_draw->VtxBuffer[separator_start].pos.y == bar.Max.y - 1.f &&
+            parent_draw->VtxBuffer[separator_start + 2].pos.x == bar.Max.x &&
+            parent_draw->VtxBuffer[separator_start + 2].pos.y == bar.Max.y;
+    }, 720, 610, {}, false, 480, xspeak::WindowScroll::Tabs);
     editor.show("Scroll test");
     auto& window = plugins[0].window;
     const auto draw = [&] {
@@ -428,11 +460,29 @@ void check_scroll_page() {
         long_page = false;
         draw();
         require(page_width > 0.f && content_width == page_width, "Short page reserved space for a scrollbar");
+        require(!inset_track && stays_in_window && separator_visible, "Short tab layout changed");
         long_page = true;
         draw();
         require(content_width == page_width - scrollbar_width - 8.f, "Missing 8-unit gutter beside the scrollbar");
+        require(inset_track && stays_in_window, "The scroll track must stop 8 units from both window edges");
         require(rounded_track, "Scrollbar track has a square left corner");
-        require(thumb_over_track, "Scrollbar track covers the thumb");
+        require(thumb_over_track, "Scrollbar thumb color or draw order differs from the mockup");
+        require(inset_thumb, "Scrollbar thumb is not inset at the start of the track");
+        require(separator_visible, "A tab overlaps the neutral separator");
+        mouse_x = window.left + 100;
+        mouse_y = window.top - 100;
+        draw();
+        const auto wheel = [&](int clicks) {
+            window.handleMouseWheelFunc(reinterpret_cast<XPLMWindowID>(&window), mouse_x, mouse_y, 0,
+                                        clicks, window.refcon);
+            draw();
+        };
+        wheel(-100);
+        require(scroll == scroll_max && scroll_max > 0.f, "Could not scroll to the bottom of the tab");
+        require(inset_thumb, "Scrollbar thumb is not inset at the end of the track");
+        wheel(100);
+        require(scroll == 0.f, "Could not scroll back to the top of the tab");
+        mouse_x = mouse_y = 0;
         long_page = false;
         draw();
         require(content_width == page_width, "Page retained a gutter after its scrollbar disappeared");

@@ -47,11 +47,13 @@ struct SynthesisJob {
     std::uint32_t delivery;
     CatalogSelection selection;
     std::string frame;
-    bool preview;
+    SynthesisMode mode;
     Clock::time_point accepted;
     std::optional<Clock::time_point> started;
     bool secondary_only = false;
     CatalogPtr validated_catalog;
+
+    bool prepare_only() const { return mode == SynthesisMode::PrepareOnly; }
 
     std::uint32_t validate(const CatalogPtr& catalog) {
         if (validated_catalog == catalog) return XSPEAK_OK;
@@ -63,7 +65,7 @@ struct SynthesisJob {
     Event terminal(std::uint32_t status, std::string detail = {}, Json stats = {}) const {
         const auto queue_ms = std::chrono::duration<double, std::milli>(
             started.value_or(Clock::now()) - accepted).count();
-        return {client, id, preview ? preview_event : XSPEAK_DONE, status, 0, {},
+        return {client, id, prepare_only() ? preview_event : XSPEAK_DONE, status, 0, {},
                 std::move(detail), std::move(stats), queue_ms};
     }
 };
@@ -89,7 +91,7 @@ struct ActiveSynthesis {
         const auto status = reply.value("status", "");
         if (output_limited || status == "output_limit") return XSPEAK_OUTPUT_LIMIT;
         if (status == "cancelled") return XSPEAK_CANCELLED;
-        if (job.preview) return reply.contains("text") ? XSPEAK_OK : XSPEAK_ENGINE_ERROR;
+        if (job.prepare_only()) return reply.contains("text") ? XSPEAK_OK : XSPEAK_ENGINE_ERROR;
         return status == "ok" && offset ? XSPEAK_OK : XSPEAK_ENGINE_ERROR;
     }
 };
@@ -153,11 +155,13 @@ bool valid_catalog(const Json& catalog) {
 }
 
 SynthesisJob encode_synthesis(int client, std::uint64_t id, std::string text, Json options,
-                              std::uint32_t delivery, bool preview) {
+                              std::uint32_t delivery, SynthesisMode mode) {
     CatalogSelection selection(options);
-    auto frame = Process::encode({{"type", preview ? "preview" : "speak"}, {"id", id},
-                                  {"text", std::move(text)}, {"options", std::move(options)}});
-    return {client, id, delivery, std::move(selection), std::move(frame), preview, Clock::now(), {}};
+    Json request = {{"type", mode == SynthesisMode::PrepareOnly ? "preview" : "speak"}, {"id", id},
+                    {"text", std::move(text)}, {"options", std::move(options)}};
+    if (mode == SynthesisMode::SpeakWithPreparedText) request["include_prepared_text"] = true;
+    auto frame = Process::encode(request);
+    return {client, id, delivery, std::move(selection), std::move(frame), mode, Clock::now(), {}};
 }
 
 std::string bytes(XSpeakString string, unsigned limit) {
@@ -257,7 +261,8 @@ void add_capability_defaults(Json& catalog, const Json& defaults) {
 }
 
 template<class Endpoint>
-std::uint32_t handle_request(Endpoint& service, int client, XSpeakRequest& request, const Json& defaults, bool ready) {
+std::uint32_t handle_request(Endpoint& service, int client, XSpeakRequest& request, const Json& defaults, bool ready,
+                             SynthesisMode mode = SynthesisMode::Speak) {
     if (request.version != XSPEAK_ABI_VERSION || request.struct_size < sizeof(XSpeakRequest)) return XSPEAK_BAD_ABI;
     request.ready = ready;
     request.busy = service.busy();
@@ -276,7 +281,7 @@ std::uint32_t handle_request(Endpoint& service, int client, XSpeakRequest& reque
         }
         case XSPEAK_SPEAK:
             return service.submit(client, bytes(request.text, XSPEAK_MAX_TEXT_BYTES), request_options(request, defaults),
-                                  request.delivery, request.request_id);
+                                  request.delivery, request.request_id, mode);
         case XSPEAK_CANCEL: return service.cancel(client, request.request_id);
         default: return XSPEAK_BAD_REQUEST;
         }
@@ -452,7 +457,7 @@ struct Service::Impl {
             status = XSPEAK_CANCELLED;
             detail.clear();
         }
-        if (status == XSPEAK_OK && !current.job.preview && current.job.delivery == XSPEAK_COMPLETE)
+        if (status == XSPEAK_OK && !current.job.prepare_only() && current.job.delivery == XSPEAK_COMPLETE)
             events.push_back({current.job.client, current.job.id, XSPEAK_AUDIO, XSPEAK_OK, 0, std::move(current.complete)});
         events.push_back(current.job.terminal(status, std::move(detail), std::move(stats)));
         operation = std::monostate{};
@@ -610,8 +615,8 @@ bool Service::Impl::dispatch_operation(Clock::time_point& deadline) {
     jobs.pop_front();
     auto& current = *synthesis();
     current.job.started = Clock::now();
-    deadline = *current.job.started + (current.job.preview ? 30s : std::chrono::seconds(current.timeouts.first_audio_seconds));
-    if (!current.job.preview) {
+    deadline = *current.job.started + (current.job.prepare_only() ? 30s : std::chrono::seconds(current.timeouts.first_audio_seconds));
+    if (!current.job.prepare_only()) {
         preload_error.clear();
         const auto& selection = current.job.selection;
         model_loading = loaded_model != selection.model ||
@@ -739,7 +744,7 @@ void Service::Impl::run() {
         auto input = engine.receive();
         for (auto& frame : input.frames) {
             if (!frame.samples.empty()) {
-                if (!current || current->job.preview || frame.id != current->job.id || frame.offset != current->offset ||
+                if (!current || current->job.prepare_only() || frame.id != current->job.id || frame.offset != current->offset ||
                     !std::all_of(frame.samples.begin(), frame.samples.end(), [](float v) { return std::isfinite(v) && std::abs(v) <= 1.f; })) {
                     malformed = true; break;
                 }
@@ -856,11 +861,11 @@ void Service::Impl::run() {
                 }
                 if (!current || message.value("id", std::uint64_t(0)) != current->job.id) { malformed = true; break; }
                 if (type == "prepared") {
-                    if (current->job.client < 0 && !current->cancel_sent)
+                    if (current->job.mode == SynthesisMode::SpeakWithPreparedText && !current->cancel_sent)
                         emit({current->job.client, current->job.id, prepared_event, XSPEAK_OK, 0, {}, message.value("text", "")});
                     continue;
                 }
-                if (type != (current->job.preview ? "preview" : "done")) { malformed = true; break; }
+                if (type != (current->job.prepare_only() ? "preview" : "done")) { malformed = true; break; }
                 {
                     std::lock_guard lock(mutex);
                     const auto status = current->terminal_status(message);
@@ -869,7 +874,7 @@ void Service::Impl::run() {
                         detail = ui_strings.value("error.audio_output_limit", "Audio delivery limit exceeded");
                     auto stats = message.value("stats", Json());
                     if (status == XSPEAK_ENGINE_ERROR)
-                        record_incident(current->job.preview ? IncidentSource::Pronunciation : IncidentSource::Synthesis, status);
+                        record_incident(current->job.prepare_only() ? IncidentSource::Pronunciation : IncidentSource::Synthesis, status);
                     if (type == "done") {
                         const auto& model = message.at("loaded_model");
                         if (!model.is_null() && !model.is_string()) { malformed = true; break; }
@@ -933,19 +938,19 @@ Service::~Service() {
     if (impl_->writer) impl_->writer->flush();
 }
 
-std::uint32_t Service::request(int client, XSpeakRequest& request, const Json& defaults) {
-    return handle_request(*this, client, request, defaults, ready());
+std::uint32_t Service::request(int client, XSpeakRequest& request, const Json& defaults, SynthesisMode mode) {
+    return handle_request(*this, client, request, defaults, ready(), mode);
 }
 
 std::uint32_t Service::submit(int client, std::string text, Json options, std::uint32_t delivery,
-                              std::uint64_t& id, bool preview) {
+                              std::uint64_t& id, SynthesisMode mode) {
     if (!valid_text(text)) return XSPEAK_BAD_REQUEST;
     std::lock_guard lock(impl_->mutex);
     if (!impl_->ready()) return XSPEAK_UNAVAILABLE;
     if (impl_->models.pending || impl_->jobs.size() >= 8 || impl_->events.size() >= max_events) return XSPEAK_BUSY;
     const auto status = CatalogSelection(options).validate(impl_->catalog->entries);
     if (status != XSPEAK_OK) return status;
-    auto job = encode_synthesis(client, impl_->next_id, std::move(text), std::move(options), delivery, preview);
+    auto job = encode_synthesis(client, impl_->next_id, std::move(text), std::move(options), delivery, mode);
     if (job.frame.empty()) return XSPEAK_BAD_REQUEST;
     job.validated_catalog = impl_->catalog;
     id = impl_->next_id++;
@@ -1235,16 +1240,16 @@ EnginePool::Route EnginePool::route(const Json& options, bool preview) const {
 }
 
 std::uint32_t EnginePool::submit(int client, std::string text, Json options, std::uint32_t delivery,
-                                 std::uint64_t& id, bool preview) {
+                                 std::uint64_t& id, SynthesisMode mode) {
     if (!valid_text(text)) return XSPEAK_BAD_REQUEST;
     const auto model = options.value("model", impl_->policy.default_model);
     options["model"] = model;
     options["weight_format"] = impl_->policy.weight_format;
-    const auto destination = route(options, preview);
+    const auto destination = route(options, mode == SynthesisMode::PrepareOnly);
     account_primary_failure(destination.primary_epoch);
     if (destination.status != XSPEAK_OK) return destination.status;
     if (impl_->queue.size() >= 8 || impl_->events.size() >= max_events) return XSPEAK_BUSY;
-    auto job = encode_synthesis(client, impl_->next_id, std::move(text), std::move(options), delivery, preview);
+    auto job = encode_synthesis(client, impl_->next_id, std::move(text), std::move(options), delivery, mode);
     if (job.frame.empty()) return XSPEAK_BAD_REQUEST;
     job.secondary_only = destination.secondary_only;
     id = impl_->next_id++;
@@ -1353,7 +1358,7 @@ void EnginePool::dispatch() {
             job = jobs.erase(job);
             continue;
         }
-        const auto lane = other_model || (impl_->active[0] && !job->preview) ? 1u : 0u;
+        const auto lane = other_model || (impl_->active[0] && !job->prepare_only()) ? 1u : 0u;
         if (impl_->active[lane]) { ++job; continue; }
         auto status = impl_->policy.permits(job->selection.model) ? job->validate(catalog) : XSPEAK_MODEL_UNAVAILABLE;
         if (lane == 1 && status == XSPEAK_OK) {
@@ -1380,7 +1385,7 @@ void EnginePool::dispatch() {
         const auto model = impl_->secondary->model_status();
         const auto can_reuse = [&](const SynthesisJob& job) {
             return job.selection.model == model.loaded_model &&
-                (impl_->needs_secondary(job) || (impl_->limit == 2 && !job.preview));
+                (impl_->needs_secondary(job) || (impl_->limit == 2 && !job.prepare_only()));
         };
         if (jobs.empty() && model.state == ModelState::Unloaded) park_secondary();
         else if (!secondary_needed) {

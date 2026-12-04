@@ -188,7 +188,6 @@
   "error.text_large": "Texte préparé trop long",
   "error.prepared": "Texte préparé invalide",
   "error.profile_setting": "Le réglage invalide « {setting} » a repris sa valeur par défaut.",
-  "error.profile_size": "Profil trop volumineux",
   "error.picker": "Impossible d’ouvrir le sélecteur de dossier Windows",
   "error.picker_path": "Choisissez un dossier local ou monté",
   "engine.synthesis_limit": "Auxiliaires en parallèle",

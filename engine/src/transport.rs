@@ -53,6 +53,8 @@ enum Command {
     },
     Speak {
         id: u64,
+        #[serde(default)]
+        include_prepared_text: bool,
         #[serde(flatten)]
         request: Request,
     },
@@ -258,7 +260,11 @@ pub fn serve() -> Result<()> {
                 )?;
             }
             Command::Locale { ui_strings } => locale::set_catalog(ui_strings),
-            Command::Speak { id, request } => {
+            Command::Speak {
+                id,
+                include_prepared_text,
+                request,
+            } => {
                 use std::cell::RefCell;
                 let out = RefCell::new(&mut output);
                 let stopped = || matches!(cancelled.load(Ordering::Acquire), value if value == id || value == u64::MAX);
@@ -279,10 +285,13 @@ pub fn serve() -> Result<()> {
                         Ok(())
                     },
                     |text| {
-                        message(
-                            *out.borrow_mut(),
-                            json!({"type":"prepared","id":id,"text":text}),
-                        )
+                        if include_prepared_text {
+                            message(
+                                *out.borrow_mut(),
+                                json!({"type":"prepared","id":id,"text":text}),
+                            )?;
+                        }
+                        Ok(())
                     },
                 );
                 let mut terminal = match result {

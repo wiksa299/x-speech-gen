@@ -547,7 +547,8 @@ void Provider::enable() {
     interface_language = requested_language = read_interface_language(locale_preferences);
     auto models = root;
     if (const char* override_root = std::getenv("XSPEAK_MODEL_ROOT")) models = fs::u8path(override_root);
-    window = std::make_unique<Window>([this] { draw(); }, 720, 610, root / "NotoSans-Regular.ttf", true, 480);
+    window = std::make_unique<Window>([this] { draw(); }, 720, 610, root / "NotoSans-Regular.ttf",
+                                      true, 480, WindowScroll::Tabs);
     window->load_locale(ui, root, interface_language);
     player = std::make_unique<Player>();
     auto preferences = fs::u8path(prefs).parent_path() / "X-Speech-Speak.json";
@@ -757,8 +758,7 @@ void Provider::poll() {
         if (event.client == local_client) {
             if (event.id != local_request) continue;
             auto& feedback = local_action == LocalAction::Voice ? voice_info : info;
-            const bool preview_finished = event.kind == preview_event ||
-                (event.kind == XSPEAK_DONE && local_action == LocalAction::Pronunciation);
+            const bool preview_finished = event.kind == preview_event;
             const bool cancelled_preview = preview_finished && cancelling_preview && event.status == XSPEAK_CANCELLED;
             if (event.kind != XSPEAK_AUDIO && event.status != XSPEAK_OK && !cancelled_preview)
                 feedback = {event.detail.empty() ? ui.text(status_key(event.status)) : event.detail,
@@ -769,7 +769,7 @@ void Provider::poll() {
                 local_request = 0;
                 cancelling_preview = false;
             } else if (event.kind == prepared_event) {
-                if (event.status == XSPEAK_OK && local_action != LocalAction::Voice) prepared = event.detail;
+                prepared = event.detail;
             } else {
                 player->finish(event.status == XSPEAK_OK);
                 if (local_action == LocalAction::Listen && event.status == XSPEAK_OK && !stopped_listen) {
@@ -814,8 +814,10 @@ void Provider::start_local(LocalAction action) {
     auto& feedback = voice_preview ? voice_info : info;
     feedback.clear();
     if (!voice_preview) prepared.clear();
+    const auto mode = prepare_only ? SynthesisMode::PrepareOnly :
+        voice_preview ? SynthesisMode::Speak : SynthesisMode::SpeakWithPreparedText;
     const auto status = service->submit(local_client, voice_preview ? selected_language().sample : text,
-        std::move(selected), prepare_only ? XSPEAK_COMPLETE : XSPEAK_STREAM, local_request, prepare_only);
+        std::move(selected), prepare_only ? XSPEAK_COMPLETE : XSPEAK_STREAM, local_request, mode);
     if (status == XSPEAK_OK) {
         local_action = action;
         stopped_listen = false;
@@ -1755,7 +1757,7 @@ void Provider::draw() {
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
-        ImGui::EndTabBar();
+        end_settings_tabs();
     }
     ImGui::PopStyleColor(9);
     ImGui::PopStyleVar(6);

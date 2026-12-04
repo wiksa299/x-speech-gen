@@ -26,14 +26,17 @@ void pop_compact_control_style();
 bool begin_scroll_page(const char* id);
 bool begin_settings_tabs(const char* id);
 bool begin_settings_tab(const char* label);
+void end_settings_tabs();
 void draw_disclosure_triangle(bool open);
 void wrapped_item_tooltip(const char* text, bool focused = false);
+
+enum class WindowScroll { Content, Tabs };
 
 class Window {
 public:
     explicit Window(std::function<void()> draw, int width = 690, int height = 680,
                     const std::filesystem::path& fallback_font = {}, bool section_headings = false,
-                    int minimum_width = 0);
+                    int minimum_width = 0, WindowScroll scroll = WindowScroll::Content);
     ~Window();
     Window(const Window&) = delete;
     Window& operator=(const Window&) = delete;
@@ -48,7 +51,6 @@ public:
     void section_heading(const char* text, bool field_label = false) const;
     void help_heading(const char* title, const char* help);
     bool visible() const;
-    bool pointer_pressed() const { return mouse_down_; }
 
 private:
     static void draw_cb(XPLMWindowID window, void* data);
@@ -74,6 +76,7 @@ private:
     std::function<void()> draw_content_;
     std::filesystem::path base_font_;
     bool section_headings_;
+    WindowScroll scroll_;
     const Locale* locale_ = nullptr;
     FontFace locale_font_;
     ImVector<ImWchar> extra_glyphs_;
@@ -92,7 +95,6 @@ private:
     const char* clipboard_notice_ = nullptr;
     std::chrono::steady_clock::time_point clipboard_notice_until_{};
     void* texture_ = nullptr;
-    bool mouse_down_ = false;
     bool keyboard_ = false;
     bool keyboard_navigation_ = false;
     float frame_time_ = 0;

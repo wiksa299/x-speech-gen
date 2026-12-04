@@ -188,7 +188,6 @@
   "error.text_large": "Texto preparado demasiado largo",
   "error.prepared": "Texto preparado no válido",
   "error.profile_setting": "El ajuste no válido «{setting}» volvió a su valor predeterminado.",
-  "error.profile_size": "Perfil demasiado grande",
   "error.picker": "No se pudo abrir el selector de carpetas de Windows",
   "error.picker_path": "Selecciona una carpeta local o montada",
   "engine.synthesis_limit": "Procesos auxiliares en paralelo",

@@ -78,14 +78,24 @@ void pop_compact_control_style() {
 }
 
 bool begin_scroll_page(const char* id) {
+    constexpr float scrollbar_gap = 8.f;
+    constexpr auto track_color = IM_COL32(33, 33, 36, 255);
+    const auto tabs_bottom = ImGui::GetCurrentTabBar()->BarRect.Max.y;
+    const auto page_top = tabs_bottom + scrollbar_gap;
+    const auto page_bottom = ImGui::GetWindowPos().y + ImGui::GetWindowHeight() - scrollbar_gap;
+    const auto top_padding = std::max(0.f, ImGui::GetCursorScreenPos().y - page_top);
+    ImGui::SetCursorScreenPos({ImGui::GetCursorScreenPos().x, page_top});
     auto* parent_draw = ImGui::GetWindowDrawList();
-    const auto track_color = ImGui::GetColorU32(ImGuiCol_ScrollbarBg);
     // ImGui may draw child decorations in the parent. Keep the track behind either draw list.
     parent_draw->ChannelsSplit(2);
     parent_draw->ChannelsSetCurrent(1);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.f, top_padding});
     ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, IM_COL32(0, 0, 0, 0));
-    const bool visible = ImGui::BeginChild(id, {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
-    ImGui::PopStyleColor();
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, IM_COL32(88, 88, 92, 255));
+    const bool visible = ImGui::BeginChild(id, {0.f, std::max(1.f, page_bottom - page_top)},
+                                          ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground);
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar();
     auto& page = *ImGui::GetCurrentWindow();
     if (visible && page.ScrollbarY) {
         parent_draw->ChannelsSetCurrent(0);
@@ -93,10 +103,11 @@ bool begin_scroll_page(const char* id) {
         const float radius = std::min({5.f, track.GetWidth() * .5f, track.GetHeight() * .5f});
         parent_draw->AddRectFilled(track.Min, track.Max, track_color, radius);
         // Keep the content clear of the scrollbar without moving its left edge.
-        constexpr float scrollbar_gap = 8.f;
-        page.WorkRect.Max.x -= scrollbar_gap;
-        page.ParentWorkRect.Max.x -= scrollbar_gap;
-        page.ContentRegionRect.Max.x -= scrollbar_gap;
+        if (ImGui::GetContentRegionAvail().x > scrollbar_gap) {
+            page.WorkRect.Max.x -= scrollbar_gap;
+            page.ParentWorkRect.Max.x -= scrollbar_gap;
+            page.ContentRegionRect.Max.x -= scrollbar_gap;
+        }
     }
     parent_draw->ChannelsMerge();
     return visible;
@@ -107,12 +118,15 @@ bool begin_settings_tabs(const char* id) {
     ImGui::PushStyleVar(ImGuiStyleVar_TabBarBorderSize, 0.f);
     const bool visible = ImGui::BeginTabBar(id, ImGuiTabBarFlags_DrawSelectedOverline);
     ImGui::PopStyleVar(2);
-    if (!visible) return false;
-    // ImGui uses the selected tab fill for the separator. Use the neutral border color here.
-    const auto& rect = ImGui::GetCurrentTabBar()->BarRect;
+    return visible;
+}
+
+void end_settings_tabs() {
+    const auto rect = ImGui::GetCurrentTabBar()->BarRect;
+    ImGui::EndTabBar();
+    // Draw the neutral separator after the tabs so their fills cannot cover it.
     ImGui::GetWindowDrawList()->AddRectFilled({rect.Min.x, rect.Max.y - 1.f}, rect.Max,
                                              ImGui::GetColorU32(ImGuiCol_Border));
-    return true;
 }
 
 bool begin_settings_tab(const char* label) {
@@ -144,8 +158,8 @@ void draw_disclosure_triangle(bool open) {
 }
 
 Window::Window(std::function<void()> draw, int width, int height, const std::filesystem::path& fallback_font,
-               bool section_headings, int minimum_width)
-    : draw_content_(std::move(draw)), base_font_(fallback_font), section_headings_(section_headings) {
+               bool section_headings, int minimum_width, WindowScroll scroll)
+    : draw_content_(std::move(draw)), base_font_(fallback_font), section_headings_(section_headings), scroll_(scroll) {
     const auto previous = ImGui::GetCurrentContext();
     imgui_ = ImGui::CreateContext();
     ImGui::SetCurrentContext(previous);
@@ -515,7 +529,6 @@ void Window::set_title(const char* title) {
 void Window::hide() {
     if (!window_) return;
     Context context(imgui_);
-    mouse_down_ = false;
     if (keyboard_) XPLMTakeKeyboardFocus(nullptr);
     keyboard_ = false;
     keyboard_navigation_ = false;
@@ -541,9 +554,9 @@ int Window::click_cb(XPLMWindowID, int x, int y, XPLMMouseStatus status, void* d
     Context context(self.imgui_);
     self.position(x, y);
     if (status != xplm_MouseDrag) {
-        self.mouse_down_ = status == xplm_MouseDown;
-        if (self.mouse_down_) self.keyboard_navigation_ = false;
-        ImGui::GetIO().AddMouseButtonEvent(0, self.mouse_down_);
+        const bool pressed = status == xplm_MouseDown;
+        if (pressed) self.keyboard_navigation_ = false;
+        ImGui::GetIO().AddMouseButtonEvent(0, pressed);
     }
     return 1;
 }
@@ -624,8 +637,13 @@ void Window::draw() {
     ImGui::NewFrame();
     ImGui::SetNextWindowPos({0, 0});
     ImGui::SetNextWindowSize(io.DisplaySize);
-    constexpr auto flags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+    auto flags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings;
+    if (scroll_ == WindowScroll::Tabs) {
+        flags |= ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+        // The tabs manage their own scroll extent inside the fixed window.
+        ImGui::SetNextWindowContentSize({0.f, 1.f});
+    }
     ImGui::Begin("##xspeak", nullptr, flags);
     try { draw_content_(); }
     catch (const std::exception&) {

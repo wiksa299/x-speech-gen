@@ -41,7 +41,8 @@ FolderPicker::Selection FolderPicker::Impl::pick(const Json& command) {
         input = false;
         lock.unlock();
         auto batch = process.receive();
-        for (const auto& frame : batch.frames) {
+        if (!batch.frames.empty()) {
+            const auto& frame = batch.frames.front();
             if (!frame.message.is_object() || frame.message.value("type", "") != "folder_pick") return failure();
             const auto path = frame.message.value("path", Json{});
             if (path.is_string()) {

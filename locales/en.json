@@ -188,7 +188,6 @@
   "error.text_large": "Prepared text too large",
   "error.prepared": "Invalid prepared text",
   "error.profile_setting": "Invalid setting “{setting}” was reset to its default.",
-  "error.profile_size": "Profile too large",
   "error.picker": "Could not initialize the Windows folder picker",
   "error.picker_path": "Select a local or mounted filesystem folder",
   "engine.synthesis_limit": "Parallel helpers",

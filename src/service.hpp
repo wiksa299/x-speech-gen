@@ -100,6 +100,8 @@ struct SynthesisTimeouts {
     int audio_gap_seconds = 3;
 };
 
+enum class SynthesisMode { Speak, SpeakWithPreparedText, PrepareOnly };
+
 struct SynthesisJob;
 struct InstalledCatalog;
 class PreferenceWriter;
@@ -115,9 +117,10 @@ public:
     Service(const Service&) = delete;
     Service& operator=(const Service&) = delete;
 
-    std::uint32_t request(int client, XSpeakRequest& request, const Json& defaults);
+    std::uint32_t request(int client, XSpeakRequest& request, const Json& defaults,
+                          SynthesisMode mode = SynthesisMode::Speak);
     std::uint32_t submit(int client, std::string text, Json options, std::uint32_t delivery,
-                         std::uint64_t& id, bool preview = false);
+                         std::uint64_t& id, SynthesisMode mode = SynthesisMode::Speak);
     std::uint32_t cancel(int client, std::uint64_t id);
     bool request_queued(int client, std::uint64_t id) const;
     std::vector<Event> drain();
@@ -176,7 +179,7 @@ public:
 
     std::uint32_t request(int client, XSpeakRequest& request, const Json& defaults);
     std::uint32_t submit(int client, std::string text, Json options, std::uint32_t delivery,
-                         std::uint64_t& id, bool preview = false);
+                         std::uint64_t& id, SynthesisMode mode = SynthesisMode::Speak);
     std::uint32_t cancel(int client, std::uint64_t id);
     bool request_queued(int client, std::uint64_t id) const;
     void advance();
