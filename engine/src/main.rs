@@ -411,6 +411,10 @@ impl Engine {
         self.loaded.as_ref().map(|loaded| loaded.model.as_str())
     }
 
+    fn loaded_weight_format(&self) -> Option<WeightFormat> {
+        self.loaded.as_ref().map(|loaded| loaded.format)
+    }
+
     fn preload(&mut self, options: &Options) -> Result<()> {
         let (model, _, voice, path) = self.resolve(options)?;
         let (id, format, voice) = (

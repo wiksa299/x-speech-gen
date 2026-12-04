@@ -127,7 +127,7 @@ void wrapped_item_tooltip(const char* text, bool focused) {
     if (!ImGui::BeginTooltip()) return;
     const float width = std::clamp(ImGui::GetIO().DisplaySize.x - 40.f, 1.f, 360.f);
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
-    draw_feedback(text);
+    ImGui::TextUnformatted(text);
     ImGui::PopTextWrapPos();
     ImGui::EndTooltip();
 }
@@ -137,7 +137,7 @@ void draw_disclosure_triangle(bool open) {
     const auto max = ImGui::GetItemRectMax();
     const float font = ImGui::GetFontSize();
     constexpr float scale = .70f; // Match the tree nodes used by request cards.
-    const auto color = ImGui::GetColorU32(ImGuiCol_Text);
+    const auto color = ImGui::GetColorU32(ImGuiCol_TextDisabled);
     const ImVec2 origin{max.x - ImGui::GetStyle().FramePadding.x - font,
         (min.y + max.y - font * scale) * .5f};
     ImGui::RenderArrow(ImGui::GetWindowDrawList(), origin, color, open ? ImGuiDir_Up : ImGuiDir_Down, scale);

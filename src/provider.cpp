@@ -11,6 +11,7 @@
 #include <XPLMMenus.h>
 #include <XPLMProcessing.h>
 #include <XPLMUtilities.h>
+#include <imgui_internal.h>
 #include <misc/cpp/imgui_stdlib.h>
 
 #include <algorithm>
@@ -69,6 +70,13 @@ const char* model_key(const std::string& id) {
     if (id == "phonon-40m-en") return "model.en40";
     if (id == "phonon-40m-multilingual") return "model.multi";
     return "voice.model";
+}
+
+std::string model_with_format(const std::string& id, const std::string& format) {
+    std::string label = ui.text(model_key(id));
+    if (format == "q8") label += " · Q8";
+    if (format == "safetensors") label += " · F32";
+    return label;
 }
 
 std::string engine_memory_text(std::optional<std::uint64_t> bytes) {
@@ -220,11 +228,40 @@ struct RequestActivity {
     double queue_ms = -1., total_ms = 0.;
     std::uint32_t status = XSPEAK_OK;
     std::string detail;
+    bool expanded = false;
 
     double elapsed_ms() const {
         return std::chrono::duration<double, std::milli>(Clock::now() - accepted).count();
     }
 };
+
+struct TestTimings {
+    std::string model, format;
+    double queue_ms, setup_ms, first_ms, total_ms;
+};
+
+std::optional<TestTimings> test_timings(const Event& event) {
+    const auto model = event.stats.find("model");
+    if (model == event.stats.end() || !model->is_string() || model->get_ref<const std::string&>().empty())
+        return std::nullopt;
+    const auto duration = [&](const char* key) {
+        const auto value = event.stats.find(key);
+        if (value == event.stats.end() || !value->is_number()) return -1.;
+        const auto ms = value->get<double>();
+        return std::isfinite(ms) && ms >= 0. ? ms : -1.;
+    };
+    const auto format = event.stats.find("weight_format");
+    return TestTimings{model->get<std::string>(),
+        format != event.stats.end() && format->is_string() ? format->get<std::string>() : "",
+        event.queue_ms, duration("setup_ms"), duration("first_ms"), duration("total_ms")};
+}
+
+std::string timing_label(double milliseconds) {
+    if (!std::isfinite(milliseconds) || milliseconds < 0.) return "—";
+    char text[48]{};
+    std::snprintf(text, sizeof(text), "%.0f ms", milliseconds);
+    return text;
+}
 
 enum class LocalAction { Pronunciation, Listen, Voice };
 enum class LoadPolicy { FirstUse, Activation };
@@ -442,6 +479,7 @@ private:
     std::unique_ptr<Player> player;
     std::map<std::uint64_t, RequestActivity> owners;
     std::deque<std::pair<std::uint64_t, RequestActivity>> activity;
+    std::uint64_t pressed_activity_request = 0;
     std::map<XPLMPluginID, std::string> clients;
     std::shared_future<bool> clipboard_copy;
     std::optional<bool> clipboard_result;
@@ -469,6 +507,8 @@ private:
     std::uint64_t local_request = 0;
     LocalAction local_action = LocalAction::Pronunciation;
     bool cancelling_preview = false;
+    bool stopped_listen = false;
+    std::optional<TestTimings> last_test;
     int test_profile = XSPEAK_DEFAULT_RADIO_PROFILE;
 
     const SpokenLanguage& selected_language() const {
@@ -732,6 +772,9 @@ void Provider::poll() {
                 if (event.status == XSPEAK_OK && local_action != LocalAction::Voice) prepared = event.detail;
             } else {
                 player->finish(event.status == XSPEAK_OK);
+                if (local_action == LocalAction::Listen && event.status == XSPEAK_OK && !stopped_listen) {
+                    if (auto timings = test_timings(event)) last_test = std::move(timings);
+                }
                 local_request = 0;
             }
             if ((event.kind == prepared_event || event.kind == preview_event) && event.status == XSPEAK_OK)
@@ -775,6 +818,7 @@ void Provider::start_local(LocalAction action) {
         std::move(selected), prepare_only ? XSPEAK_COMPLETE : XSPEAK_STREAM, local_request, prepare_only);
     if (status == XSPEAK_OK) {
         local_action = action;
+        stopped_listen = false;
         if (!prepare_only) player->begin();
     } else {
         feedback = {ui.text(status_key(status)), request_feedback_tone(status)};
@@ -792,6 +836,7 @@ void Provider::draw_listen(LocalAction action, bool ready) {
     if (clicked) {
         if (stopping) {
             if (local_request) service->cancel(local_client, local_request);
+            if (action == LocalAction::Listen) stopped_listen = true;
             player->finish(false);
         } else {
             start_local(action);
@@ -1010,14 +1055,11 @@ bool Provider::draw_model_settings(bool ready) {
         const auto right_edge = ImGui::GetCursorPosX() + room;
         const auto status = service->model_status();
         const auto secondary_status = service->secondary_model_status();
-        const auto installed_name = [&](const std::string& model) {
-            return std::string(ui.text(model_key(model))) + (synthesis.weight_format == "q8" ? " · Q8" : " · F32");
-        };
         const auto line_width = [&](const std::string& label) {
             return std::min(room, ImGui::CalcTextSize(label.c_str()).x + 16.f);
         };
         const bool loaded = status.state == ModelState::Ready;
-        const auto label = loaded ? installed_name(status.loaded_model) : ui.text(model_state_key(status.state));
+        const auto label = loaded ? model_with_format(status.loaded_model, status.weight_format) : ui.text(model_state_key(status.state));
         window->section_heading(ui.text("models.title"));
         const auto width = line_width(label);
         if (ImGui::GetItemRectSize().x + width + ImGui::GetStyle().ItemSpacing.x <= room)
@@ -1027,7 +1069,7 @@ bool Provider::draw_model_settings(bool ready) {
         if (secondary_status.state != ModelState::Unloaded) {
             const bool secondary_loaded = secondary_status.state == ModelState::Ready;
             const auto secondary_label = secondary_loaded ?
-                ui.format("models.secondary_status", {{"model", installed_name(secondary_status.loaded_model)}}) :
+                ui.format("models.secondary_status", {{"model", model_with_format(secondary_status.loaded_model, secondary_status.weight_format)}}) :
                 ui.text("models.secondary_loading");
             ImGui::SetCursorPosX(right_edge - line_width(secondary_label));
             status_line(secondary_label.c_str(), secondary_loaded ? status_green : status_amber);
@@ -1413,20 +1455,27 @@ void Provider::draw_activity() {
     draw_disclosure_triangle(ImGui::IsPopupOpen("client-list-popup"));
     ImGui::SetNextWindowPos({corner.x, corner.y + 6.f}, ImGuiCond_Appearing, {1.f, 0.f});
     ImGui::SetNextWindowSizeConstraints({std::min(240.f, room), 0.f}, {std::min(360.f, room), 300.f});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {style.ItemSpacing.x, 7.f});
     if (ImGui::BeginPopup("client-list-popup")) {
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(1.f, std::min(328.f, room - 24.f)));
         draw_feedback(ui.text(count ? "activity.clients_help" : "activity.clients_empty"));
         for (const auto& client : clients) {
             if (!enabled(client)) continue;
             const auto& [id, name] = client;
+            ImGui::Separator();
             ImGui::TextWrapped("%s", name.empty() ?
                 ui.format("activity.client", {{"id", std::to_string(id)}}).c_str() : name.c_str());
         }
         ImGui::PopTextWrapPos();
         ImGui::EndPopup();
     }
-    for (const auto& entry : activity) {
-        const auto& row = entry.second;
+    ImGui::PopStyleVar();
+    constexpr auto mouse_button = ImGuiMouseButton_Left;
+    const bool clicked = ImGui::IsMouseClicked(mouse_button);
+    const bool released = ImGui::IsMouseReleased(mouse_button);
+    if (clicked || (!released && !ImGui::IsMouseDown(mouse_button))) pressed_activity_request = 0;
+    for (auto& entry : activity) {
+        auto& row = entry.second;
         const bool stream = row.delivery == XSPEAK_STREAM;
         const auto id = std::to_string(entry.first);
         ImGui::PushID(id.c_str());
@@ -1439,6 +1488,7 @@ void Provider::draw_activity() {
         ImGui::PopStyleVar();
         if (visible) {
             bool open = false;
+            bool over_heading = false;
             const auto indent = ImGui::GetTreeNodeToLabelSpacing();
             const auto status_width = ImGui::CalcTextSize(status).x;
             const auto status_column = std::min(status_width + 2.f, ImGui::GetContentRegionAvail().x * .45f);
@@ -1450,8 +1500,11 @@ void Provider::draw_activity() {
                 const bool clipped = ImGui::CalcTextSize(row.name.c_str()).x + indent > ImGui::GetContentRegionAvail().x;
                 ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(0, 0, 0, 0));
                 ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32(0, 0, 0, 0));
+                ImGui::SetNextItemOpen(row.expanded, ImGuiCond_Always);
                 open = ImGui::TreeNodeEx("detail", ImGuiTreeNodeFlags_SpanAllColumns | ImGuiTreeNodeFlags_NoTreePushOnOpen,
                                          "%s", row.name.c_str());
+                row.expanded = open;
+                over_heading = ImGui::IsMouseHoveringRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), false);
                 ImGui::PopStyleColor(2);
                 if (clipped) wrapped_item_tooltip(row.name.c_str());
                 ImGui::TableNextColumn();
@@ -1474,8 +1527,7 @@ void Provider::draw_activity() {
             if (open) {
                 const auto timing = [](const char* label, double value) {
                     ImGui::TextDisabled("%s", label);
-                    if (value >= 0.) ImGui::Text("%.0f ms", value);
-                    else ImGui::TextUnformatted("—");
+                    ImGui::TextUnformatted(timing_label(value).c_str());
                 };
                 if (ImGui::BeginTable("timings", 3)) {
                     ImGui::TableNextColumn();
@@ -1500,12 +1552,20 @@ void Provider::draw_activity() {
                 }
             }
             ImGui::Unindent(indent);
+            // The tree node handles clicks on the heading and keyboard activation.
+            if ((clicked || released) &&
+                ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_NoPopupHierarchy)) {
+                if (clicked && !over_heading) pressed_activity_request = entry.first;
+                if (released && pressed_activity_request == entry.first &&
+                    !ImGui::IsMouseDragPastThreshold(mouse_button)) row.expanded = !open;
+            }
         }
         ImGui::EndChild();
         if (&entry != &activity.back())
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() - style.ItemSpacing.y + 8.f);
         ImGui::PopID();
     }
+    if (released) pressed_activity_request = 0;
     draw_feedback(ui.text(activity.empty() ? "activity.empty" : "activity.hint"));
 }
 
@@ -1514,10 +1574,10 @@ void Provider::draw_diagnostic() {
     const auto model_status = service->model_status();
     std::string engine_label = ui.text(engine_state_key(engine));
     if (const auto* detail = engine_failure_key(engine.failure)) engine_label += std::string(" · ") + ui.text(detail);
-    const auto* loaded_model = model_status.state == ModelState::Ready ?
-        ui.text(model_key(model_status.loaded_model)) : "—";
+    const auto loaded_model = model_status.state == ModelState::Ready ?
+        model_with_format(model_status.loaded_model, model_status.weight_format) : "—";
     const auto secondary = service->secondary_model_status();
-    const char* secondary_label = secondary.state == ModelState::Ready ? ui.text(model_key(secondary.loaded_model)) :
+    const auto secondary_label = secondary.state == ModelState::Ready ? model_with_format(secondary.loaded_model, secondary.weight_format) :
         secondary.state == ModelState::Loading ? ui.text("models.secondary_loading") :
         ui.text(!synthesis.allow_secondary && engine.synthesis_limit == 1 ? "models.secondary_blocked" : "models.secondary_unloaded");
     const bool storage_failed = engine_preferences_failed || language_save_failed || !service->preferences_error().empty();
@@ -1552,6 +1612,17 @@ void Provider::draw_diagnostic() {
         {ui.text("diagnostic.settings_storage"), storage_failed ? ui.text("error.preferences") : "OK",
             storage_failed ? FeedbackTone::Error : FeedbackTone::Neutral}
     };
+    std::array<Field, 4> timing_fields{};
+    std::string tested_model;
+    if (last_test) {
+        tested_model = model_with_format(last_test->model, last_test->format);
+        timing_fields = {{
+            {ui.text("activity.queue"), timing_label(last_test->queue_ms)},
+            {ui.text("diagnostic.test_setup"), timing_label(last_test->setup_ms)},
+            {ui.text("diagnostic.test_first_audio"), timing_label(last_test->first_ms)},
+            {ui.text("diagnostic.test_total"), timing_label(last_test->total_ms)}
+        }};
+    }
     const auto incidents = service->recent_incidents();
     const auto incident_lines = [&](const Incident& incident) {
         const auto* code = incident.status == XSPEAK_ENGINE_LOST ? "XSPEAK_ENGINE_LOST" :
@@ -1571,6 +1642,10 @@ void Provider::draw_diagnostic() {
     if (ImGui::Button(ui.label("diagnostic.copy"))) {
         std::string report;
         for (const auto& field : fields) report += std::string(field.label) + ": " + field.value + "\n";
+        if (last_test) {
+            report += std::string("\n") + ui.text("diagnostic.last_test_timings") + "\n" + tested_model + "\n";
+            for (const auto& field : timing_fields) report += std::string(field.label) + ": " + field.value + "\n";
+        }
         if (!incidents.empty()) {
             report += std::string("\n") + ui.text("diagnostic.incidents") + "\n";
             for (const auto& incident : incidents) {
@@ -1588,13 +1663,12 @@ void Provider::draw_diagnostic() {
         draw_feedback(ui.text(*clipboard_result ? "diagnostic.copied" : "diagnostic.copy_failed"),
                       *clipboard_result ? FeedbackTone::Neutral : FeedbackTone::Error);
     }
-    if (ImGui::BeginChild("diagnostic-state", {}, card_flags)) {
-        window->section_heading(ui.text("diagnostic.state"));
+    const auto draw_fields = [](const char* table, const auto& rows) {
         const auto label_width = std::min(174.f, ImGui::GetContentRegionAvail().x * 0.44f);
-        if (ImGui::BeginTable("diagnostic-fields", 2, ImGuiTableFlags_NoPadOuterX)) {
+        if (ImGui::BeginTable(table, 2, ImGuiTableFlags_NoPadOuterX)) {
             ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, label_width);
             ImGui::TableSetupColumn("##value", ImGuiTableColumnFlags_WidthStretch);
-            for (const auto& [label, value, tone] : fields) {
+            for (const auto& [label, value, tone] : rows) {
                 ImGui::TableNextColumn();
                 draw_feedback(label);
                 ImGui::TableNextColumn();
@@ -1602,6 +1676,21 @@ void Provider::draw_diagnostic() {
                 else ImGui::TextWrapped("%s", value.c_str());
             }
             ImGui::EndTable();
+        }
+    };
+    if (ImGui::BeginChild("diagnostic-state", {}, card_flags)) {
+        window->section_heading(ui.text("diagnostic.state"));
+        draw_fields("diagnostic-fields", fields);
+    }
+    ImGui::EndChild();
+
+    if (ImGui::BeginChild("diagnostic-test", {}, card_flags)) {
+        window->section_heading(ui.text("diagnostic.last_test_timings"));
+        if (last_test) {
+            draw_feedback(tested_model.c_str());
+            draw_fields("test-timing-fields", timing_fields);
+        } else {
+            draw_feedback(ui.text("diagnostic.no_test"));
         }
     }
     ImGui::EndChild();

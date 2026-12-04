@@ -72,6 +72,11 @@ namespace {
 constexpr std::size_t max_events = 1024;
 constexpr std::size_t max_profile_bytes = 16 * 1024;
 
+std::string string_field(const Json& object, const char* key) {
+    const auto value = object.find(key);
+    return value != object.end() && value->is_string() ? value->get<std::string>() : std::string{};
+}
+
 struct ActiveSynthesis {
     SynthesisJob job;
     SynthesisTimeouts timeouts;
@@ -356,6 +361,7 @@ struct Service::Impl {
     Json pending_models;
     Json pending_preload;
     std::string loaded_model;
+    std::string loaded_format;
     std::string preload_error;
     bool model_loading = false;
     bool profile_retry_blocked = false;
@@ -382,6 +388,11 @@ struct Service::Impl {
     bool locale_changed = false;
     bool stopping = false;
     std::thread worker;
+
+    void set_loaded_model(std::string model, std::string format = {}) {
+        loaded_format = !model.empty() && (format == "q8" || format == "safetensors") ? std::move(format) : "";
+        loaded_model = std::move(model);
+    }
 
     void confirm_catalog(std::string path, Json entries) {
         // A secondary shares the primary snapshot only after its own handshake confirms both fields.
@@ -456,7 +467,7 @@ struct Service::Impl {
         if (engine_failure != failure)
             record_incident(IncidentSource::Engine, failure == EngineFailure::Timeout ? XSPEAK_TIMEOUT : status);
         engine_failure = failure;
-        loaded_model.clear();
+        set_loaded_model({});
         model_loading = false;
         if (std::holds_alternative<PreloadOperation>(operation))
             preload_error = ui_strings.value("status.engine_lost", "Engine disconnected");
@@ -602,7 +613,9 @@ bool Service::Impl::dispatch_operation(Clock::time_point& deadline) {
     deadline = *current.job.started + (current.job.preview ? 30s : std::chrono::seconds(current.timeouts.first_audio_seconds));
     if (!current.job.preview) {
         preload_error.clear();
-        model_loading = loaded_model != current.job.selection.model;
+        const auto& selection = current.job.selection;
+        model_loading = loaded_model != selection.model ||
+            (!selection.format.empty() && loaded_format != selection.format);
     }
     return engine.send_frame(std::move(current.job.frame));
 }
@@ -652,7 +665,7 @@ void Service::Impl::run() {
                 park_requested = false;
                 availability = Availability::Unavailable;
                 effective_threads = 0;
-                loaded_model.clear();
+                set_loaded_model({});
                 preload_error.clear();
                 lock.unlock();
                 engine.stop();
@@ -675,7 +688,7 @@ void Service::Impl::run() {
                 phase = Phase::Sleeping;
                 availability = Availability::Sleeping;
                 effective_threads = 0;
-                loaded_model.clear();
+                set_loaded_model({});
                 lock.unlock();
                 engine.stop();
                 continue;
@@ -732,7 +745,7 @@ void Service::Impl::run() {
                 }
                 if (!current->offset) {
                     std::lock_guard lock(mutex);
-                    loaded_model = current->job.selection.model;
+                    set_loaded_model(current->job.selection.model, current->job.selection.format);
                     model_loading = false;
                     awaiting_first_synthesis = false;
                 }
@@ -794,7 +807,8 @@ void Service::Impl::run() {
                     }
                     operation = std::monostate{};
                     model_loading = false;
-                    loaded_model = model.is_string() ? model.get<std::string>() : std::string{};
+                    set_loaded_model(model.is_string() ? model.get<std::string>() : std::string{},
+                                     string_field(message, "loaded_weight_format"));
                     preload_error = detail.is_string() ? detail.get<std::string>() : std::string{};
                     if (!preload_error.empty()) record_incident(IncidentSource::Model, XSPEAK_ENGINE_ERROR);
                     awaiting_first_synthesis = !loaded_model.empty() && preload_error.empty();
@@ -829,7 +843,7 @@ void Service::Impl::run() {
                     } else {
                         if (model_change->stage != FolderStage::Finishing) { malformed = true; break; }
                         if (model_change->activate) {
-                            loaded_model.clear();
+                            set_loaded_model({});
                             preload_error.clear();
                             awaiting_first_synthesis = false;
                             confirm_catalog(std::move(model_change->path), std::move(model_change->catalog));
@@ -861,7 +875,9 @@ void Service::Impl::run() {
                         if (!model.is_null() && !model.is_string()) { malformed = true; break; }
                         auto actual_model = model.is_string() ? model.get<std::string>() : std::string{};
                         if (actual_model != loaded_model) awaiting_first_synthesis = false;
-                        loaded_model = std::move(actual_model);
+                        auto format = string_field(message, "loaded_weight_format");
+                        if (format.empty()) format = string_field(stats, "weight_format");
+                        set_loaded_model(std::move(actual_model), std::move(format));
                         model_loading = false;
                         update_cache_usage(message);
                     }
@@ -1029,7 +1045,7 @@ ModelStatus Service::model_status() const {
     std::lock_guard lock(impl_->mutex);
     const auto state = impl_->model_loading || impl_->pending_preload.is_object() ? ModelState::Loading :
         impl_->loaded_model.empty() ? ModelState::Unloaded : ModelState::Ready;
-    return {state, impl_->preload_error, impl_->loaded_model};
+    return {state, impl_->preload_error, impl_->loaded_model, impl_->loaded_format};
 }
 EngineStatus Service::engine_status(std::uint64_t* epoch) const {
     std::lock_guard lock(impl_->mutex);
@@ -1051,7 +1067,7 @@ bool Service::restart_engine() {
     if (!impl_->can_restart()) return false;
     impl_->availability = Availability::Restarting;
     impl_->effective_threads = 0;
-    impl_->loaded_model.clear();
+    impl_->set_loaded_model({});
     impl_->preload_error.clear();
     impl_->input_changed = true;
     impl_->changed.notify_one();
@@ -1066,7 +1082,7 @@ bool Service::set_engine_mode(EngineMode mode) {
     impl_->availability = Availability::Unavailable;
     impl_->park_requested |= mode != EngineMode::Enabled;
     impl_->effective_threads = 0;
-    impl_->loaded_model.clear();
+    impl_->set_loaded_model({});
     impl_->preload_error.clear();
     impl_->input_changed = true;
     impl_->changed.notify_one();
@@ -1396,7 +1412,7 @@ Json EnginePool::catalog() const {
 }
 
 ModelStatus EnginePool::secondary_model_status() const {
-    return impl_->secondary ? impl_->secondary->model_status() : ModelStatus{ModelState::Unloaded, {}, {}};
+    return impl_->secondary ? impl_->secondary->model_status() : ModelStatus{ModelState::Unloaded, {}, {}, {}};
 }
 
 EngineStatus EnginePool::engine_status() const {

@@ -38,6 +38,7 @@ struct ModelStatus {
     ModelState state;
     std::string error;
     std::string loaded_model;
+    std::string weight_format;
 };
 
 enum class EngineMode { Enabled, Suspended, Disabled };

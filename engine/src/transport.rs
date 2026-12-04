@@ -252,6 +252,7 @@ pub fn serve() -> Result<()> {
                     &mut output,
                     json!({
                         "type":"preloaded", "loaded_model":engine.loaded_model(), "detail":detail,
+                        "loaded_weight_format":engine.loaded_weight_format(),
                         "cache_bytes":xn_gemm::packed_cache::stats().0
                     }),
                 )?;
@@ -295,6 +296,7 @@ pub fn serve() -> Result<()> {
                     }
                 };
                 terminal["loaded_model"] = json!(engine.loaded_model());
+                terminal["loaded_weight_format"] = json!(engine.loaded_weight_format());
                 terminal["cache_bytes"] = json!(xn_gemm::packed_cache::stats().0);
                 message(&mut output, terminal)?;
             }

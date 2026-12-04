@@ -267,8 +267,11 @@ void test_engine_pool(const fs::path& engine, const fs::path& model_assets) {
         }
     }, [&] { return first_done && second_done; }, "The simultaneous syntheses did not finish");
     require(first_samples && second_samples && second_overtook_first, "The two syntheses ran sequentially");
-    require(pool.model_status().loaded_model == primary.at("model") &&
-        pool.secondary_model_status().loaded_model == other.at("model"), "Auxiliaries did not retain independent models");
+    const auto primary_status = pool.model_status();
+    const auto secondary_status = pool.secondary_model_status();
+    require(primary_status.loaded_model == primary.at("model") && primary_status.weight_format == "q8" &&
+        secondary_status.loaded_model == other.at("model") && secondary_status.weight_format == "q8",
+        "Helpers did not report their loaded models and weight formats independently");
     const auto cache = pool.engine_status().cache;
     require(cache && cache->budget_mib == 16 && cache->helpers == 2 &&
         cache->used_bytes <= 32 * 1024 * 1024, "The two helpers did not report cache usage within their combined budget");
@@ -382,6 +385,15 @@ int main(int argc, char** argv) {
             } else if (event.kind == XSPEAK_DONE) {
                 require(statuses.emplace(event.id, event.status).second, "Duplicate result");
                 queue_ms.emplace(event.id, event.queue_ms);
+                if (event.status == XSPEAK_OK) {
+                    const auto setup = event.stats.value("setup_ms", -1.);
+                    const auto first = event.stats.value("first_ms", -1.);
+                    const auto total = event.stats.value("total_ms", -1.);
+                    require(setup >= 0. && first >= setup && total >= first &&
+                        event.stats.value("model", "") == options.at("model") &&
+                        event.stats.value("weight_format", "") == "q8",
+                        "A successful synthesis did not report its engine timings and model");
+                }
                 if (event.status != XSPEAK_OK && event.status != XSPEAK_CANCELLED) std::cerr << event.detail << '\n';
             }
         }
@@ -532,8 +544,8 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(150ms);
     const auto preloaded = service.model_status();
     require(preloaded.state == ModelState::Ready && preloaded.loaded_model == options.at("model").get<std::string>() &&
-        service.drain().empty(),
-        "Preloading sent audio or unloaded the model before its first use");
+        preloaded.weight_format == "q8" && service.drain().empty(),
+        "Preload did not retain the expected model and weight format without delivering audio");
     sample_memory(0);
 
     const auto check_model_queue = [&](int count, bool cold) {
